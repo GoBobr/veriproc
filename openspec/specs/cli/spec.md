@@ -590,7 +590,13 @@ In the target model, `relationships` queries machine-readable provenance links f
 
 ### Requirement: Cancel Command
 
-`cancel` SHALL request cancellation of a run through the API, mapping to `POST /tasks/{task_id}/runs/{retry_index}/cancel`, and MUST NOT contact the scheduler directly. It MUST accept a task-scoped run reference and MAY accept `--reason`, `--yes`, `--quiet`, or output-format flags. It MUST additionally accept a station-scoped sweep mode: when invoked with `--station STATION_ID` instead of a run reference, it requests cancellation of every non-terminal run of that station through the same per-run cancellation API.
+`cancel` SHALL request run cancellation through the API, mapping to `POST /tasks/{task_id}/runs/{retry_index}/cancel`, and MUST NOT contact the scheduler directly. It MUST accept a task-scoped run reference and MAY accept `--reason`, `--yes`, `--quiet`, or output-format flags.
+
+#### Scenario: Station sweep mode
+
+- **GIVEN** `cancel --station STATION_ID` instead of a run reference
+- **WHEN** invoked
+- **THEN** it requests cancellation of every non-terminal run of that station through the same per-run cancellation API
 
 #### Scenario: Request vs completed
 - **GIVEN** a cancellation accepted while the run is not yet terminal
@@ -647,7 +653,9 @@ In the target model, `relationships` queries machine-readable provenance links f
 
 **Additional normative rules for this requirement:**
 
-Output MUST distinguish cancellation request accepted from cancellation completed, showing the current run state and, when available, scheduler cancellation request state, active job, and timestamps. The command MUST surface invalid state transitions, unsupported cancellation, reconciliation in progress, authorization failures, dependency failures, and not-found responses, preserving the server error code and mapping it to the appropriate exit code. In station-sweep mode the command MUST obtain its run list from the API's run-list endpoint scoped to the station, follow the API's pagination, and issue one cancellation request per non-terminal run; the station sweep MUST NOT pause the station or otherwise change station state.
+Output MUST distinguish cancellation request accepted from cancellation completed, showing the current run state and, when available, scheduler cancellation request state, active job, and timestamps. The command MUST surface invalid state transitions, unsupported cancellation, reconciliation in progress, authorization failures, dependency failures, and not-found responses, preserving the server error code and mapping it to the appropriate exit code.
+
+In station-sweep mode the command MUST obtain its run list from the API's run-list endpoint scoped to the station, follow the API's pagination, and issue one cancellation request per non-terminal run. The station sweep MUST NOT pause the station or otherwise change station state.
 
 ### Requirement: Cancel Confirmation Policy
 
