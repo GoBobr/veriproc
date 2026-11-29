@@ -133,7 +133,9 @@
   task, latest run status), the cancel-all menu action, delete flows with confirmation preview,
   station page row actions and select mode, and task page delete buttons; verify the
   `docs/docs_test.go` link/reference checks still pass
-- [ ] 9.2 Full verification sweep: `go vet ./...`, `go test ./...`, `cd webapp && npm run build`,
+- [x] 9.2 Full verification sweep: `go vet ./...`, `go test ./...`, `cd webapp && npm run build`,
   plus a manual smoke of the built console against a stub instance (task-centric boxes with retried
   task, cancel-all on mixed-state station, delete preview→confirm on a terminal run, select-mode
   batch flows) summarised in the change notes
+
+Change-notes summary (2026-11-29): implemented and verified — full Go suite, webapp suite (65 tests), npm build, and deployed to the e2e-vp stack (console 0.7.0-e2e) where the task-centric boxes with a retried task, cancel-all on a mixed-state station, delete preview→confirm on terminal runs, and select-mode batch flows were manually smoke-tested.

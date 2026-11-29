@@ -88,38 +88,40 @@ without losing core controls.
 ### Requirement: Station Row Rendering
 
 Each station row SHALL render a fixed station label on the left, a strip of a configurable number of
-visible execution slots (default 12), and per-interval success and failure counters on the right.
+visible execution slots (default 12) with at most one non-empty box per task, and per-interval
+success and failure counters on the right.
 
 #### Scenario: Slot semantics and colors
 
 - **GIVEN** a station row is rendered
 - **WHEN** each slot is displayed
 - **THEN** an empty slot is rendered in neutral gray
-- **AND** a running run is rendered in an active accent color such as blue
-- **AND** a queued, accepted, or dispatching run is rendered in a neutral pending color such as slate or gray
-- **AND** failed runs and failed tasks with no run ever created MUST remain visible in red until an operator
+- **AND** a task whose latest run is running is rendered in an active accent color such as blue
+- **AND** a task whose latest run is queued, accepted, or dispatching is rendered in a neutral pending color such as slate or gray
+- **AND** failed tasks (latest run failed or cancelled, or failed with no run ever created) MUST remain visible in red until an operator
   explicitly hides them
-- **AND** completed runs MUST remain visible for a configurable visibility timeout (30s recommended) and MUST
+- **AND** completed tasks MUST remain visible for a configurable visibility timeout (30s recommended) and MUST
   disappear automatically after the backend observes successful terminal completion and the timeout expires,
   except while the completed-runs toggle is active, in which case they MUST remain visible until their
   terminal timestamp falls outside the selected interval
 
 #### Scenario: Deterministic slot ordering
 
-- **GIVEN** visible slot occupants
+- **GIVEN** visible slot occupants (one per task)
 - **WHEN** they are ordered
-- **THEN** the ordering MUST be deterministic: running runs oldest first by run start time, completed runs
-  within the visibility timeout newest first by terminal timestamp, queued or accepted runs oldest first by
-  task creation time, failed or cancelled runs and immediately-failed tasks still visible newest first by
+- **THEN** the ordering MUST be deterministic: tasks with running runs oldest first by run start time, tasks with
+  completed runs within the visibility timeout newest first by terminal timestamp, queued or accepted tasks oldest first by
+  task creation time, failed or cancelled tasks still visible newest first by
   terminal timestamp, then empty slots
 - **AND** if an occupant lacks terminal or creation timestamps the gateway MAY use another stable deterministic
   fallback such as upstream list order or retry index
 
 #### Scenario: Overflow badge
 
-- **GIVEN** more non-empty runs exist than visible slots
+- **GIVEN** more non-empty task occupants exist than visible slots
 - **WHEN** the row is rendered
-- **THEN** the row MUST display an overflow badge such as `+5` rather than silently truncating the count
+- **THEN** the row MUST display an overflow badge such as `+5` counting tasks beyond the visible slot count, rather
+  than silently truncating the count
 
 #### Scenario: Interval counters
 
@@ -183,8 +185,10 @@ Right-clicking a station name SHALL open a context menu; for viewers it MUST NOT
 
 - **GIVEN** an operator user right-clicks a station name
 - **WHEN** the menu opens
-- **THEN** it MUST offer pause station, unpause station, and submit task
+- **THEN** it MUST offer pause station, unpause station, submit task, and cancel-all for the
+  station's non-terminal runs
 - **AND** only one of pause or unpause MAY be enabled at a time according to current station state
+- **AND** cancel-all MUST issue run cancellations without changing the station paused state
 
 #### Scenario: Submit dialog validation
 
@@ -198,20 +202,29 @@ Right-clicking a station name SHALL open a context menu; for viewers it MUST NOT
 
 ### Requirement: Task-Box Context Menu
 
-Right-clicking a task box SHALL open a context menu scoped to the represented run or task.
+Right-clicking a task box SHALL open a context menu scoped to the task the box represents, with actions acting on the task's latest run where run-scoped.
 
 #### Scenario: Box actions per state
 
 - **GIVEN** an operator user right-clicks a task box
-- **WHEN** the run is running or queued
-- **THEN** the menu MUST offer kill or cancel
-- **WHEN** the run is failed or cancelled and terminal
+- **WHEN** the task's latest run is running or queued
+- **THEN** the menu MUST offer kill or cancel, targeting the latest run
+- **WHEN** the task's latest run is failed or cancelled and terminal
 - **THEN** the menu MUST offer retry, which creates a new run for the underlying task, and if still visible
   it MUST offer hide-from-view acknowledgment
-- **WHEN** the run is a completed canonical run
+- **WHEN** the task's latest run is a completed canonical run
 - **THEN** retry SHOULD NOT be offered by default
 - **AND** the UI label MAY be `Kill` but the backend API operation MUST remain `cancel`
 - **AND** hide-from-view MUST affect dashboard visibility only and MUST NOT delete records, files, logs, or artifacts
+
+#### Scenario: Box delete action
+
+- **GIVEN** an operator user right-clicks a non-empty task box
+- **WHEN** the menu opens
+- **THEN** it MUST offer delete task, which opens the delete confirmation dialog with the upstream
+  dry-run report before any deletion is issued
+- **AND** when the task has non-terminal runs, the confirmed deletion cancels them first and waits
+  for terminal state before deleting
 
 #### Scenario: Box click navigation
 
@@ -230,7 +243,17 @@ browser, and a quick-view pane.
 - **WHEN** the header is rendered
 - **THEN** it MUST display `task_id`, current selected run reference, station identifier, task window start
   and end, run state, upstream instance identifier, working-root path when access policy allows, and
-  links or buttons for cancel, retry, and refresh when authorized
+  links or buttons for cancel, retry, delete task, delete current run, and refresh when authorized
+
+#### Scenario: Task and run delete buttons
+
+- **GIVEN** the task detail page and an operator session
+- **WHEN** the header action buttons are rendered
+- **THEN** delete current run and delete task are offered regardless of run state
+- **AND** both open the delete confirmation dialog with the upstream dry-run report
+- **AND** a confirmed deletion of a non-terminal current run cancels it first, and a confirmed task
+  deletion cancels every non-terminal run of the task first
+- **AND** task deletion navigates away from the page on success
 
 #### Scenario: Run selector
 
@@ -268,16 +291,38 @@ for ASCII or UTF-8 text files including logs, and metadata plus a download actio
 ### Requirement: Station Activity Table
 
 Clicking a station label SHALL open a station activity page in a new browser tab displaying a paginated,
-sortable table of all runs for that station.
+sortable table of all runs for that station, with per-row cancel and delete actions and a select mode for
+batch operations.
 
 #### Scenario: Table columns
 
 - **GIVEN** the station activity page
 - **WHEN** runs are listed
 - **THEN** the table MUST contain at minimum `task_id` linked to the task detail page, `retry_index` rendered
-  as a coloured badge, `created_at`, `working_root`, and a coloured `state` button that opens the task detail
-  page in a new tab when clicked
+  as a coloured badge, `created_at`, `working_root`, a coloured `state` button that opens the task detail
+  page in a new tab when clicked, and a per-row actions column
 - **AND** adjacent runs belonging to the same task SHOULD be visually grouped
+
+#### Scenario: Per-row cancel and delete
+
+- **GIVEN** an operator session on the station activity page
+- **WHEN** the per-row actions are rendered
+- **THEN** cancel is offered for non-terminal runs and grayed out for terminal runs
+- **AND** delete (trash bin) is offered for every run regardless of state
+- **AND** delete opens the delete confirmation dialog for that run before any deletion is issued, and
+  a confirmed deletion of a non-terminal run cancels it first
+
+#### Scenario: Select mode
+
+- **GIVEN** the station activity page
+- **WHEN** select mode is toggled (button next to Config)
+- **THEN** a checkbox column appears, and a separate button group with select all, unselect all, cancel
+  selected, and delete selected is shown only while select mode is active
+- **AND** select all and unselect all apply to the runs visible on the current page
+- **WHEN** cancel selected is invoked
+- **THEN** cancellation is requested for each selected non-terminal run
+- **WHEN** delete selected is invoked
+- **THEN** an aggregated delete confirmation dialog is shown before any deletion is issued
 
 #### Scenario: Sorting and pagination
 
@@ -406,8 +451,9 @@ many upstream calls. The minimum endpoints are:
 - **GIVEN** the dashboard endpoint
 - **WHEN** it responds
 - **THEN** the response MUST already contain station rows expanded into a UI-friendly shape with instance
-  status, `since`, `last_refresh`, per-station paused state, success/failure counts, slot occupants with
-  kinds and task/retry identity, and an overflow count
+  status, `since`, `last_refresh`, per-station paused state, success/failure counts, task-deduplicated slot
+  occupants with kinds and task/retry identity, and an overflow count counting tasks beyond the visible
+  slot count
 
 **Additional normative rules for this requirement:**
 
@@ -416,11 +462,17 @@ many upstream calls. The minimum endpoints are:
   optional and additive; omitting it keeps the visibility-timeout behavior)
 - `POST /api/console/instances/{instance_id}/stations/{station_id}/pause`
 - `POST /api/console/instances/{instance_id}/stations/{station_id}/unpause`
+- `POST /api/console/instances/{instance_id}/stations/{station_id}/cancel-all` (cancels every non-terminal
+  run of the station; reports per-run outcomes; does not pause the station)
 - `POST /api/console/instances/{instance_id}/stations/{station_id}/submissions`
 - `GET /api/console/instances/{instance_id}/stations/{station_id}/config`
 - `POST /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/cancel`
 - `POST /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/hide?station_id=...`
 - `POST /api/console/instances/{instance_id}/tasks/{task_id}/retry`
+- `DELETE /api/console/instances/{instance_id}/tasks/{task_id}` (proxies upstream task deletion; supports
+  `dry_run=true`; always non-cascade)
+- `DELETE /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}` (proxies upstream run
+  deletion; supports `dry_run=true`; always non-cascade)
 - `GET /api/console/instances/{instance_id}/tasks/{task_id}`
 - `GET /api/console/instances/{instance_id}/tasks/{task_id}/runs`
 - `GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/tree`
@@ -452,7 +504,8 @@ slice verified with automated unit tests before or alongside the console gateway
   `GET /api/v1/stations/summary?since=...`, `GET /api/v1/stations/{station_id}/summary?since=...`,
   `POST /api/v1/stations/{station_id}/pause`, `POST /api/v1/stations/{station_id}/unpause`, and
   `GET /api/v1/tasks/{task_id}/runs`
-- **AND** it SHOULD reuse existing upstream endpoints for tasks, runs, retry, cancel, jobs, artifacts, and logs
+- **AND** it SHOULD reuse existing upstream endpoints for tasks, runs, retry, cancel, jobs, artifacts, logs,
+  task deletion, and run deletion
 
 **Additional normative rules for this requirement:**
 
@@ -466,6 +519,8 @@ Minimum upstream capabilities:
 - unpause a station
 - retry an eligible task
 - retrieve run lists for a task
+- cancel an individual run by stable identity
+- delete a task and delete a run with dry-run reporting of what would be removed
 
 ### Requirement: Station Summary Contract
 
@@ -491,10 +546,19 @@ caller-supplied interval, and a last-authoritative-refresh timestamp.
 - **GIVEN** the upstream station summary
 - **WHEN** it is returned
 - **THEN** it contains only non-empty visible occupants
-- **AND** empty slots, overflow badges, and hidden-run suppression are presentation responsibilities of the
+- **AND** empty slots, overflow badges, task-centric deduplication of occupants, and hidden-run suppression are presentation responsibilities of the
   console gateway and frontend
 - **AND** if the gateway needs an overflow count beyond what the summary includes, it MUST compute it from
   summary counts plus additional task/run queries or document that overflow is unavailable
+
+#### Scenario: Oversized fetch for deduplication
+
+- **GIVEN** the gateway renders a task-centric station row with a visible slot count
+- **WHEN** it requests the upstream station summary
+- **THEN** it MUST request an occupant slot cap larger than the visible slot count so multiple runs of one
+  task cannot crowd out other tasks before console-side deduplication
+- **AND** the upstream summary itself remains run-derivable; task-centric occupancy is not an upstream
+  requirement
 
 #### Scenario: Enriching failed tasks with no run
 
@@ -1082,3 +1146,141 @@ title, sourced from the gateway configuration.
 - **WHEN** the top bar and tab title are rendered
 - **THEN** they display the built-in default `VeriProc Operator Console` until a `page_title`
   value is available
+
+### Requirement: Task-Centric Slot Occupancy
+
+Dashboard station-row boxes SHALL represent tasks, not individual runs: at most one non-empty box
+per task SHALL be rendered, reflecting the status of the task's latest run.
+
+#### Scenario: Multiple runs of one task show one box
+
+- **GIVEN** a task with two visible runs (for example a failed first attempt and a running retry)
+- **WHEN** the station row is rendered
+- **THEN** exactly one box is shown for the task
+- **AND** the box kind and color reflect the latest run (highest `retry_index`; ties broken by
+  latest creation time)
+- **AND** the box carries the latest run's `task_id` and `retry_index` identity
+
+#### Scenario: Fetch cap exceeds visible slots
+
+- **GIVEN** the gateway requests upstream station summaries
+- **WHEN** run-based occupants could crowd out other tasks within the visible slot count
+- **THEN** the gateway MUST request an occupant cap strictly larger than the visible slot count
+  before deduplicating to one occupant per task and truncating to the visible slot count
+- **AND** the visible slot count and overflow badge MUST be task-based after deduplication
+
+#### Scenario: Box actions act on the representing run
+
+- **GIVEN** a deduplicated task box
+- **WHEN** an operator triggers cancel, hide, push, or navigation on the box
+- **THEN** the action targets the run identified by the box's `task_id` and `retry_index` (the
+  latest run)
+- **AND** retry targets the task as before
+
+#### Scenario: Hidden acknowledgment survives deduplication
+
+- **GIVEN** the latest run of a task is failed or cancelled and hidden by the operator
+- **WHEN** the station row is rendered
+- **THEN** no box is shown for that task, even when older runs of the task exist (older runs are never
+  shown once superseded by a newer run)
+- **AND** a later new run of the same task makes the box visible again with the new run's status
+
+### Requirement: Delete Confirmation Dialog
+
+Every console delete action SHALL open a confirmation dialog before any destructive call is made.
+The dialog SHALL show the upstream dry-run deletion report — the same information the CLI prints:
+per-table deletion counts, task and run IDs, and working-root paths to be removed — plus
+confirmation and dismiss actions. Console deletions SHALL always be non-cascade.
+
+#### Scenario: Dry-run preview before deletion
+
+- **GIVEN** an operator triggers a delete action (task box menu, station page row or selection, or
+  task page button)
+- **WHEN** the confirmation dialog opens
+- **THEN** it queries the upstream deletion endpoint in dry-run mode and displays the resulting
+  report before any deletion happens
+- **AND** nothing is deleted when the operator dismisses the dialog
+
+#### Scenario: Confirmation deletes with non-cascade semantics
+
+- **GIVEN** the confirmation dialog is open with a preview shown
+- **WHEN** the operator confirms
+- **THEN** the gateway issues the deletion without the cascade flag, preserving descendant tasks
+  and upstream references as the upstream non-cascade deletion semantics define
+- **AND** the console MUST NOT offer a cascade option
+
+#### Scenario: Non-terminal targets are cancelled before deletion
+
+- **GIVEN** a run that is not in a terminal state (complete, failed, cancelled), or a task with any
+  non-terminal run
+- **WHEN** the operator confirms deletion of that target
+- **THEN** the gateway MUST request cancellation of that run (or of every non-terminal run of the
+  task) before issuing the deletion
+- **AND** the deletion is issued only once the cancelled run(s) reach a terminal state within a
+  bounded wait window
+- **AND** if a run fails to cancel, cancellation is refused, or the wait window expires, nothing is
+  deleted for that target and the reason is surfaced to the operator
+
+#### Scenario: Partial failure surfaces in dialog
+
+- **GIVEN** the confirmed deletion or its dry-run preview fails for some targets
+- **WHEN** the outcome returns
+- **THEN** the dialog or page MUST surface the failure reason per target rather than silently
+  dropping it
+
+#### Scenario: Batch selection aggregates previews
+
+- **GIVEN** the operator selects multiple runs and triggers delete selected
+- **WHEN** the confirmation dialog opens
+- **THEN** it shows an aggregated preview summing the per-target dry-run reports (deletion counts,
+  run IDs, working roots) with the number of selected targets
+
+#### Scenario: Task deletion navigates away
+
+- **GIVEN** the task detail page is open and the operator confirms task deletion
+- **WHEN** the deletion succeeds
+- **THEN** the page navigates away from the deleted task (to the station view when the task
+  station is known, otherwise to the dashboard)
+
+### Requirement: Station Cancel All Running
+
+The console gateway SHALL expose a station-scoped cancel action that requests cancellation of
+every non-terminal run of that station. The action SHALL NOT pause the station and SHALL NOT
+otherwise change station state.
+
+#### Scenario: Operator cancels all from station menu
+
+- **GIVEN** an operator right-clicks a station label
+- **WHEN** the station has running and queued runs
+- **THEN** the context menu offers cancel-all and invoking it requests cancellation of every
+  non-terminal run of the station through the upstream per-run cancellation endpoint
+- **AND** the station paused state is unchanged
+
+#### Scenario: Terminal runs are skipped
+
+- **GIVEN** a station with terminal and non-terminal runs
+- **WHEN** cancel-all is invoked
+- **THEN** only non-terminal runs receive cancellation requests
+- **AND** terminal runs and already-terminal transitions observed during the sweep are reported as
+  skipped, not failed
+
+#### Scenario: Partial failure is reported per run
+
+- **GIVEN** some cancellation requests fail upstream
+- **WHEN** the cancel-all operation completes
+- **THEN** the response reports per-run outcomes (cancelled, skipped, failed with reason) so the
+  operator can retry individual cancellations
+
+#### Scenario: Cancel-all is audited
+
+- **GIVEN** an operator invokes cancel-all
+- **WHEN** the operation finishes
+- **THEN** the gateway audit log records the action with the station, instance, counts, and
+  outcome
+
+#### Scenario: Viewer cannot cancel-all
+
+- **GIVEN** a viewer-role session
+- **WHEN** the station context menu is opened
+- **THEN** cancel-all is not offered, and a direct API call is rejected like other mutating
+  console endpoints
