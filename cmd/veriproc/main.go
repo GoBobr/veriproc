@@ -93,15 +93,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	cmd, sub, tail := dispatch(rest)
+	stdin, ttyOverride := stdinRun()
 	c := &client{
-		baseURL:   cfg.APIURL,
-		token:     cfg.Token,
-		http:      &http.Client{Timeout: cfg.Timeout},
-		out:       cfg.Output,
-		stdout:    stdout,
-		stderr:    stderr,
-		stdin:     os.Stdin,
-		followAll: !isTerminalWriter(stdout),
+		baseURL:    cfg.APIURL,
+		token:      cfg.Token,
+		http:       &http.Client{Timeout: cfg.Timeout},
+		out:        cfg.Output,
+		stdout:     stdout,
+		stderr:     stderr,
+		stdin:      stdin,
+		ttyOverride: ttyOverride,
+		followAll:  !isTerminalWriter(stdout),
 	}
 
 	switch cmd {
@@ -245,6 +247,9 @@ type client struct {
 	stdout  io.Writer
 	stderr  io.Writer
 	stdin   io.Reader
+	// ttyOverride, when set, forces the answer of stdinTTY() so tests can
+	// exercise the interactive confirmation over a piped reader.
+	ttyOverride *bool
 	// listPath is the API path of the most recent list request, used by
 	// renderList to fetch subsequent pages. Empty disables auto-paging.
 	listPath string
@@ -1399,30 +1404,73 @@ func (c *client) cmdLogs(args []string) int {
 	return ExitOK
 }
 
+// stdinTTY reports whether stdin is an interactive terminal. The ttyOverride
+// hook lets tests simulate a terminal over a piped reader.
+func (c *client) stdinTTY() bool {
+	if c.ttyOverride != nil {
+		return *c.ttyOverride
+	}
+	return term.IsTerminal(int(os.Stdin.Fd()))
+}
+
+// runWithTTYStdin is run() with an explicit stdin reader and a
+// terminal-stdin override, for CLI confirmation tests.
+func runWithTTYStdin(args []string, stdout, stderr io.Writer, stdin io.Reader, tty bool) int {
+	full := append([]string{}, args...)
+	orig := stdinRun
+	stdinRun = func() (io.Reader, *bool) { return stdin, &tty }
+	defer func() { stdinRun = orig }()
+	return run(full, stdout, stderr)
+}
+
+// stdinRun is the hook used by run to obtain the client's stdin and its
+// terminal-ness. Tests replace it via runWithTTYStdin.
+var stdinRun = func() (io.Reader, *bool) { return os.Stdin, nil }
+
 func (c *client) cmdCancel(args []string) int {
 	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
 	fs.SetOutput(c.stderr)
 	yes := fs.Bool("yes", false, "skip confirmation")
 	reason := fs.String("reason", "", "cancellation reason")
+	station := fs.String("station", "", "cancel all non-terminal runs of this station")
 	if err := fs.Parse(args); err != nil {
 		return ExitUsage
 	}
 	rest := fs.Args()
+	usage := "veriproc cancel [--yes] [--reason TEXT] (--station STATION_ID | TASK_ID/rN)"
+	if *station != "" {
+		if len(rest) > 0 {
+			fmt.Fprintln(c.stderr, usage)
+			return ExitUsage
+		}
+		return c.cmdCancelStation(*station, *reason, *yes)
+	}
 	if len(rest) < 1 {
-		fmt.Fprintln(c.stderr, "veriproc cancel [--yes] [--reason TEXT] TASK_ID/rN")
+		fmt.Fprintln(c.stderr, usage)
 		return ExitUsage
-	}
-	if !*yes {
-		fmt.Fprintln(c.stderr, "veriproc cancel: pass --yes to confirm cancellation")
-		return ExitUsage
-	}
-	body := map[string]any{}
-	if *reason != "" {
-		body["reason"] = *reason
 	}
 	runID, err := c.resolveRunID(rest[0])
 	if err != nil {
 		return c.reportErr(err)
+	}
+	if !*yes {
+		target := "run " + runID
+		if m, _, err := c.do(http.MethodGet, "/api/v1/runs/"+runID, nil); err == nil {
+			if state, _ := m["state"].(string); state != "" {
+				target += " (state: " + state + ")"
+			}
+		}
+		confirmed, usageErr := c.confirmCancellation(target)
+		if usageErr {
+			return ExitUsage
+		}
+		if !confirmed {
+			return ExitOK
+		}
+	}
+	body := map[string]any{}
+	if *reason != "" {
+		body["reason"] = *reason
 	}
 	m, raw, err := c.do(http.MethodPost, "/api/v1/runs/"+runID+"/cancel", body)
 	if err != nil {
@@ -1435,6 +1483,151 @@ func (c *client) cmdCancel(args []string) int {
 	}
 	c.renderResource(raw, m, []string{"state", "accepted", "cancellation_complete"})
 	return ExitOK
+}
+
+// confirmCancellation implements the cancel confirmation policy. When stdin
+// is an interactive terminal it prompts y/N (decline/EOF → aborted, exit 0,
+// no request). When stdin is not a terminal the caller must pass --yes; the
+// absence is a usage error.
+func (c *client) confirmCancellation(target string) (confirmed, usageErr bool) {
+	if c.stdinTTY() {
+		if !c.confirm("cancel " + target + "? [y/N] ") {
+			fmt.Fprintln(c.stderr, "veriproc cancel: aborted")
+			return false, false
+		}
+		return true, false
+	}
+	fmt.Fprintln(c.stderr, "veriproc cancel: pass --yes to confirm cancellation (stdin is not a terminal)")
+	return false, true
+}
+
+// cmdCancelStation sweeps a station's runs and cancels every non-terminal
+// one, following next_cursor pagination. Per-run outcomes are printed; the
+// exit code reflects the worst per-run outcome. A station with no
+// non-terminal runs reports nothing to cancel and exits 0.
+func (c *client) cmdCancelStation(stationID, reason string, yes bool) int {
+	type target struct {
+		runID string
+		task  string
+		retry string
+		state string
+	}
+	var targets []target
+	cursor := ""
+	for {
+		q := url.Values{}
+		q.Set("station_id", stationID)
+		q.Set("limit", "100")
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		m, _, err := c.do(http.MethodGet, "/api/v1/runs?"+q.Encode(), nil)
+		if err != nil {
+			return c.reportErr(err)
+		}
+		items, _ := m["items"].([]any)
+		for _, it := range items {
+			run, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			state, _ := run["state"].(string)
+			switch state {
+			case "complete", "failed", "cancelled":
+				continue
+			}
+			runID, _ := run["run_id"].(string)
+			if runID == "" {
+				continue
+			}
+			targets = append(targets, target{
+				runID: runID,
+				task:  formatCell(run["task_id"]),
+				retry: formatCell(run["retry_index"]),
+				state: state,
+			})
+		}
+		next, _ := m["next_cursor"].(string)
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+	if len(targets) == 0 {
+		fmt.Fprintf(c.stdout, "no non-terminal runs on station %s: nothing to cancel\n", stationID)
+		return ExitOK
+	}
+	if !yes {
+		confirmed, usageErr := c.confirmCancellation(fmt.Sprintf("all %d non-terminal run(s) on station %s", len(targets), stationID))
+		if usageErr {
+			return ExitUsage
+		}
+		if !confirmed {
+			return ExitOK
+		}
+	}
+	body := map[string]any{}
+	if reason != "" {
+		body["reason"] = reason
+	}
+	worst := ExitOK
+	cancelled := 0
+	for _, tgt := range targets {
+		m, _, err := c.do(http.MethodPost, "/api/v1/runs/"+tgt.runID+"/cancel", body)
+		if err != nil {
+			fmt.Fprintf(c.stderr, "veriproc cancel: %s/r%s: failed: %s\n", tgt.task, tgt.retry, err.Error())
+			if code := c.exitCodeOf(err); code > worst {
+				worst = code
+			}
+			continue
+		}
+		cancelled++
+		accepted, _ := m["accepted"].(bool)
+		complete, _ := m["cancellation_complete"].(bool)
+		outcome := "accepted"
+		if complete {
+			outcome = "completed"
+		}
+		if !accepted && !complete {
+			// A refused-but-clean cancel: the run went terminal racing with
+			// the sweep (or cancellation is unsupported in this state).
+			// Report it as already terminal and don't count it as cancelled;
+			// the exit code still reflects the conflict outcome.
+			outcome = "already terminal"
+			cancelled--
+			if code := c.exitCodeOf(&apiError{StatusCode: 409}); code > worst {
+				worst = code
+			}
+		}
+		fmt.Fprintf(c.stdout, "%s/r%s (%s): %s\n", tgt.task, tgt.retry, tgt.state, outcome)
+	}
+	fmt.Fprintf(c.stdout, "cancelled %d/%d run(s) on station %s\n", cancelled, len(targets), stationID)
+	return worst
+}
+
+// exitCodeOf maps a request error to the process exit code the CLI uses for
+// that failure class (exit unavailable for non-API errors).
+func (c *client) exitCodeOf(err error) int {
+	if err == nil {
+		return ExitOK
+	}
+	var ae *apiError
+	if !errors.As(err, &ae) {
+		return ExitUnavailable
+	}
+	switch ae.StatusCode {
+	case http.StatusBadRequest:
+		return ExitValidation
+	case http.StatusNotFound:
+		return ExitNotFound
+	case http.StatusConflict:
+		return ExitConflict
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return ExitAuth
+	case http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusGatewayTimeout:
+		return ExitUnavailable
+	}
+	return ExitGeneric
 }
 
 func (c *client) cmdPromote(args []string) int {

@@ -35,6 +35,12 @@ func newTestDB(t *testing.T) *DB {
 	return db
 }
 
+// deletedCall records one upstream delete invocation.
+type deletedCall struct {
+	ID     string
+	DryRun bool
+}
+
 // fakeUpstream is a deterministic in-memory UpstreamClient used by gateway
 // handler tests. It records the calls it receives so assertions can verify
 // upstream interactions.
@@ -49,6 +55,19 @@ type fakeUpstream struct {
 	retryCalls   int
 	cancelCalls  int
 	cancelErr    error
+	// statefulCancel makes CancelRun transition known non-terminal runs to
+	// "cancelled", as the real upstream does; default false keeps the raw
+	// historical behavior of only recording the call.	Expiry-path tests rely
+	// on the default; cancel-then-delete tests opt in.
+	statefulCancel bool
+	// cancelScript optionally maps a run ID to the error its CancelRun should
+	// return, letting station-sweep tests mix outcomes per run.
+	cancelScript map[string]error
+	// lastCancelReason records the body of the most recent CancelRun call.
+	lastCancelReason map[string]any
+	deleteErr    error
+	deletedRuns  []deletedCall
+	deletedTasks []deletedCall
 	taskRuns     map[string][]map[string]any
 	tasks        map[string]map[string]any
 	runs         map[string]map[string]any
@@ -156,14 +175,53 @@ func (f *fakeUpstream) ListRunArtifacts(_ context.Context, _ string) (map[string
 func (f *fakeUpstream) ListRunLogs(_ context.Context, _ string) (map[string]any, error) {
 	return map[string]any{"items": []any{}}, nil
 }
-func (f *fakeUpstream) CancelRun(_ context.Context, _ string, _ map[string]any) (map[string]any, error) {
+// cancelRunLocked records a cancellation request and, when the run is known
+// and non-terminal, transitions it to the cancelled state, mirroring
+// upstream behavior so cancel-then-delete orchestration flows in tests.
+// statefulCancel=false (for expiry-path tests) records the call but leaves
+// the run stuck in its current state as if the executor never stopped.
+func (f *fakeUpstream) cancelRunLocked(runID string) {
+	f.cancelCalls++
+	if r, ok := f.runs[runID]; ok && f.statefulCancel {
+		if st, _ := r["state"].(string); !terminalRunState(st) {
+			r["state"] = "cancelled"
+		}
+	}
+}
+func (f *fakeUpstream) CancelRun(_ context.Context, runID string, body map[string]any) (map[string]any, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.cancelCalls++
+	f.cancelRunLocked(runID)
+	f.lastCancelReason = body
+	if err, ok := f.cancelScript[runID]; ok && err != nil {
+		return nil, err
+	}
 	if f.cancelErr != nil {
 		return nil, f.cancelErr
 	}
 	return map[string]any{"cancelled": true}, nil
+}
+
+func (f *fakeUpstream) DeleteRun(_ context.Context, runID string, dryRun bool) (map[string]any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletedRuns = append(f.deletedRuns, deletedCall{ID: runID, DryRun: dryRun})
+	rep := map[string]any{"dry_run": dryRun, "run_ids": []string{runID}}
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
+	return rep, nil
+}
+
+func (f *fakeUpstream) DeleteTask(_ context.Context, taskID string, dryRun bool) (map[string]any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletedTasks = append(f.deletedTasks, deletedCall{ID: taskID, DryRun: dryRun})
+	rep := map[string]any{"dry_run": dryRun, "task_ids": []string{taskID}}
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
+	return rep, nil
 }
 
 // newTestGateway returns a fully wired gateway with a single fake instance.
@@ -743,5 +801,11 @@ func (f *fakeFailingUpstream) ListRunLogs(_ context.Context, _ string) (map[stri
 	return nil, f.err
 }
 func (f *fakeFailingUpstream) CancelRun(_ context.Context, _ string, _ map[string]any) (map[string]any, error) {
+	return nil, f.err
+}
+func (f *fakeFailingUpstream) DeleteRun(_ context.Context, _ string, _ bool) (map[string]any, error) {
+	return nil, f.err
+}
+func (f *fakeFailingUpstream) DeleteTask(_ context.Context, _ string, _ bool) (map[string]any, error) {
 	return nil, f.err
 }

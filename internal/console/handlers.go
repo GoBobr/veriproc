@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -270,6 +272,320 @@ func (g *Gateway) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, out)
 }
 
+// --- task / run deletion relays -------------------------------------------
+
+// parseDryRunFlag reports whether the console request asked for a deletion
+// preview (dry_run=true) instead of an executed deletion.
+func parseDryRunFlag(r *http.Request) bool {
+	switch strings.TrimSpace(strings.ToLower(r.URL.Query().Get("dry_run"))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
+// terminalRunState reports whether a public run state is terminal, i.e. the
+// run will never progress again and its executor job has stopped.
+func terminalRunState(state string) bool {
+	switch state {
+	case "complete", "failed", "cancelled":
+		return true
+	}
+	return false
+}
+
+// runStateOf extracts the public state from an upstream run map.
+func runStateOf(run map[string]any) string {
+	if s, ok := run["state"].(string); ok {
+		return s
+	}
+	return ""
+}
+
+// taskIDOf extracts the task_id from an upstream run map ("" when absent).
+func taskIDOf(run map[string]any) string {
+	if s, ok := run["task_id"].(string); ok {
+		return s
+	}
+	return ""
+}
+
+// retryIndexOf extracts the retry_index from an upstream run map via the
+// upstream.go coercion (missing → 0).
+func retryIndexOf(run map[string]any) int {
+	n, _ := runRetryIndex(run)
+	return n
+}
+
+// ensureRunsTerminal cancels the supplied runs that are not yet terminal and
+// waits, bounded by the gateway delete wait window, for each to reach a
+// terminal state. It reports whether any cancellation was requested. On a
+// refused cancellation or wait-window expiry it returns an error and the
+// caller MUST NOT delete: purging a still-executing run would orphan its
+// executor job mid-flight. A run observed terminal during the sweep (the
+// upstream reports 409 for the cancel request) is treated as settled.
+func (g *Gateway) ensureRunsTerminal(ctx context.Context, inst *upstreamInstance, runIDs []string) (bool, error) {
+	cancelRequested := false
+	for _, runID := range runIDs {
+		run, err := inst.client.GetRun(ctx, runID)
+		if err != nil {
+			return cancelRequested, fmt.Errorf("inspect run %s: %w", runID, err)
+		}
+		if terminalRunState(runStateOf(run)) {
+			continue // settled on its own before we got to it
+		}
+		if _, err := inst.client.CancelRun(ctx, runID, nil); err != nil {
+			// A 409 usually means the run went terminal racing with us;
+			// re-check the state before treating this as a refusal.
+			if IsUpstreamStatus(err, http.StatusConflict) {
+				if fresh, ferr := inst.client.GetRun(ctx, runID); ferr == nil && terminalRunState(runStateOf(fresh)) {
+					continue
+				}
+			}
+			return cancelRequested, fmt.Errorf("cancel run %s: %w", runID, err)
+		}
+		cancelRequested = true
+		deadline := time.Now().Add(g.deleteWait)
+		for {
+			run, err := inst.client.GetRun(ctx, runID)
+			if err != nil {
+				return cancelRequested, fmt.Errorf("inspect run %s: %w", runID, err)
+			}
+			if terminalRunState(runStateOf(run)) {
+				break
+			}
+			if time.Now().After(deadline) {
+				return cancelRequested, fmt.Errorf("run %s did not reach a terminal state within %s after cancellation", runID, g.deleteWait)
+			}
+			select {
+			case <-ctx.Done():
+				return cancelRequested, ctx.Err()
+			case <-time.After(g.deletePoll):
+			}
+		}
+	}
+	return cancelRequested, nil
+}
+
+// writeDeleteOrchestrationError maps an ensureRunsTerminal failure to the
+// console error envelope: upstream failures through the usual status
+// mapping, anything else (refused cancellation, wait-window expiry) as 409.
+func writeDeleteOrchestrationError(w http.ResponseWriter, err error) {
+	var ue *UpstreamError
+	if errors.As(err, &ue) {
+		writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
+		return
+	}
+	writeErr(w, http.StatusConflict, "cancellation_failed", err.Error())
+}
+
+// cancelAllOutcome describes what happened to one run during a station
+// cancel-all sweep.
+type cancelAllOutcome struct {
+	RunID    string `json:"run_id"`
+	TaskID   string `json:"task_id"`
+	Retry    int    `json:"retry_index"`
+	State    string `json:"state"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// handleStationCancelAll cancels every non-terminal run on a station by
+// paging through the upstream run list and issuing per-run cancels
+// sequentially. The station pause state is never modified. Terminal runs
+// (and runs that went terminal racing with the sweep, surfaced as upstream
+// 409) are reported as skipped, not failures.
+func (g *Gateway) handleStationCancelAll(w http.ResponseWriter, r *http.Request) {
+	instanceID := r.PathValue("instance_id")
+	stationID := r.PathValue("station_id")
+	inst, ok := g.instance(instanceID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "unknown_instance", "instance not configured")
+		return
+	}
+	p, _ := PrincipalFromContext(r.Context())
+
+	var body map[string]any
+	if r.Body != nil {
+		if data, err := io.ReadAll(io.LimitReader(r.Body, 1<<16)); err == nil && len(data) > 0 {
+			_ = json.Unmarshal(data, &body) // optional; reason passthrough only
+		}
+	}
+	reason, _ := body["reason"].(string)
+	var reasonArg map[string]any
+	if strings.TrimSpace(reason) != "" {
+		reasonArg = map[string]any{"reason": reason}
+	}
+
+	var cancelled, skipped, failed []cancelAllOutcome
+	cursor := ""
+	for {
+		q := url.Values{}
+		q.Set("station_id", stationID)
+		q.Set("limit", "100")
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		page, err := inst.client.ListRuns(r.Context(), q)
+		if err != nil {
+			g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, StationID: stationID, Action: "cancel_all", Status: "error", Message: err.Error()})
+			writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
+			return
+		}
+		for _, run := range page.Items {
+			out := cancelAllOutcome{
+				RunID:  RunIDOf(run),
+				TaskID: taskIDOf(run),
+				Retry:  retryIndexOf(run),
+				State:  runStateOf(run),
+			}
+			if terminalRunState(out.State) {
+				out.Reason = "terminal"
+				skipped = append(skipped, out)
+				continue
+			}
+			if _, err := inst.client.CancelRun(r.Context(), out.RunID, reasonArg); err != nil {
+				if IsUpstreamStatus(err, http.StatusConflict) {
+					// Raced to terminal: not a failure, just done on its own.
+					out.Reason = "already terminal"
+					skipped = append(skipped, out)
+					continue
+				}
+				out.Reason = errString(err)
+				failed = append(failed, out)
+				continue
+			}
+			cancelled = append(cancelled, out)
+		}
+		cursor = page.NextCursor
+		if cursor == "" {
+			break
+		}
+	}
+
+	msg := fmt.Sprintf("cancelled=%d skipped=%d failed=%d", len(cancelled), len(skipped), len(failed))
+	status := "ok"
+	if len(failed) > 0 {
+		status = "error"
+	}
+	g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, StationID: stationID, Action: "cancel_all", Status: status, Message: msg})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"station_id":  stationID,
+		"cancelled":   len(cancelled),
+		"skipped":     len(skipped),
+		"failed":      len(failed),
+		"cancelled_runs": cancelled,
+		"skipped_runs":   skipped,
+		"failed_runs":    failed,
+	})
+}
+
+// handleDeleteTask relays task deletion to the upstream cleaner.
+// dry_run=true previews without deleting. A confirmed deletion of a task
+// with non-terminal runs first cancels those runs and waits for terminal
+// state (bounded) before deleting; on refusal or expiry nothing is deleted
+// and a conflict is returned. The console never requests cascade deletion.
+func (g *Gateway) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
+	instanceID := r.PathValue("instance_id")
+	taskID := r.PathValue("task_id")
+	dryRun := parseDryRunFlag(r)
+	inst, ok := g.instance(instanceID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "unknown_instance", "instance not configured")
+		return
+	}
+	p, _ := PrincipalFromContext(r.Context())
+
+	cancelRequested := false
+	if !dryRun {
+		runs, err := inst.client.ListTaskRuns(r.Context(), taskID)
+		if err != nil {
+			g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, TaskID: taskID, Action: "delete_task", Status: "error", Message: err.Error()})
+			writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
+			return
+		}
+		nonTerminal := make([]string, 0)
+		for _, run := range runs {
+			if !terminalRunState(runStateOf(run)) {
+				if id := RunIDOf(run); id != "" {
+					nonTerminal = append(nonTerminal, id)
+				}
+			}
+		}
+		if len(nonTerminal) > 0 {
+			cancelRequested, err = g.ensureRunsTerminal(r.Context(), inst, nonTerminal)
+			if err != nil {
+				g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, TaskID: taskID, Action: "delete_task", Status: "error", Message: err.Error()})
+				writeDeleteOrchestrationError(w, err)
+				return
+			}
+		}
+	}
+
+	out, err := inst.client.DeleteTask(r.Context(), taskID, dryRun)
+	if err != nil {
+		g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, TaskID: taskID, Action: "delete_task", Status: "error", Message: err.Error()})
+		writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
+		return
+	}
+	msg := ""
+	if cancelRequested {
+		msg = "non-terminal runs cancelled before deletion"
+	}
+	g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, TaskID: taskID, Action: "delete_task", Status: "ok", Message: msg})
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleDeleteRun relays run deletion for the run identified by the stable
+// console identity (task_id, retry_index), with the same dry-run, non-cascade,
+// and cancel-then-delete semantics as handleDeleteTask.
+func (g *Gateway) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
+	instanceID := r.PathValue("instance_id")
+	taskID := r.PathValue("task_id")
+	retryIndex, err := strconv.Atoi(r.PathValue("retry_index"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "retry_index must be integer")
+		return
+	}
+	dryRun := parseDryRunFlag(r)
+	inst, ok := g.instance(instanceID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "unknown_instance", "instance not configured")
+		return
+	}
+	p, _ := PrincipalFromContext(r.Context())
+
+	run, err := ResolveRunByTaskAndRetry(r.Context(), inst.client, taskID, retryIndex)
+	if err != nil || RunIDOf(run) == "" {
+		g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, TaskID: taskID, RetryIndex: &retryIndex, Action: "delete_run", Status: "error", Message: errString(err)})
+		writeErr(w, http.StatusNotFound, "not_found", "no run for task/retry")
+		return
+	}
+	runID := RunIDOf(run)
+
+	cancelRequested := false
+	if !dryRun && !terminalRunState(runStateOf(run)) {
+		cancelRequested, err = g.ensureRunsTerminal(r.Context(), inst, []string{runID})
+		if err != nil {
+			g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, TaskID: taskID, RetryIndex: &retryIndex, Action: "delete_run", Status: "error", Message: err.Error()})
+			writeDeleteOrchestrationError(w, err)
+			return
+		}
+	}
+
+	out, err := inst.client.DeleteRun(r.Context(), runID, dryRun)
+	if err != nil {
+		g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, TaskID: taskID, RetryIndex: &retryIndex, Action: "delete_run", Status: "error", Message: err.Error()})
+		writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
+		return
+	}
+	msg := ""
+	if cancelRequested {
+		msg = "run cancelled before deletion"
+	}
+	g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, TaskID: taskID, RetryIndex: &retryIndex, Action: "delete_run", Status: "ok", Message: msg})
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (g *Gateway) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	instanceID := r.PathValue("instance_id")
 	taskID := r.PathValue("task_id")
@@ -446,6 +762,13 @@ func (g *Gateway) handleListStationRuns(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
 		return
+	}
+	// Best-effort: also surface the station's paused state so the station
+	// view can render a state-aware pause toggle. A summary failure never
+		// fails the run list itself.
+	if sum, serr := inst.client.StationSummary(r.Context(), stationID, time.Time{}); serr == nil {
+		paused := sum.Paused
+		out.Paused = &paused
 	}
 	writeJSON(w, http.StatusOK, out)
 }

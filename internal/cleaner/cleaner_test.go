@@ -139,6 +139,9 @@ func TestDeleteRun_DryRun(t *testing.T) {
 	if !rep.DryRun || rep.WorkingRootsRemoved != 0 {
 		t.Errorf("dry-run report unexpected: %+v", rep)
 	}
+	if rep.Counts.Runs != 1 {
+		t.Errorf("dry-run runs count = %d, want 1", rep.Counts.Runs)
+	}
 	if _, err := os.Stat(dir); err != nil {
 		t.Errorf("dry-run removed working root: %v", err)
 	}

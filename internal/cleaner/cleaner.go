@@ -105,6 +105,7 @@ func (s *Service) DeleteRun(ctx context.Context, runID string, dryRun, cascade b
 	}
 	if dryRun {
 		rep := &Report{DryRun: true, RunIDs: []string{run.RunID}}
+		rep.Counts.Runs = 1
 		if run.WorkingRoot != "" {
 			rep.WorkingRoots = []string{run.WorkingRoot}
 		}

@@ -606,6 +606,7 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   font-size: 11px;
   white-space: nowrap;
 }
+.station-table .run-id-cell a { color: inherit; }
 
 .working-root-cell {
   max-width: 400px;
@@ -681,3 +682,34 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   font-size: 11px;
   cursor: pointer;
 }
+
+/* --- delete dialog --- */
+.delete-dialog { min-width: 420px; max-width: 560px; }
+.delete-dialog h4 { margin: 12px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; }
+.delete-id-list { margin: 0; padding-left: 18px; max-height: 180px; overflow-y: auto; }
+.delete-id-list li { font-size: 12px; }
+.delete-id-list .mono { font-family: var(--mono, monospace); }
+button.danger { background: #b3392f; color: #fff; border: none; padding: 6px 14px; border-radius: 4px; cursor: pointer; }
+button.danger:hover:not(:disabled) { background: #96291f; }
+button.danger:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* --- station page row actions + select mode --- */
+.station-table .select-col { width: 28px; text-align: center; }
+.station-table .actions-col { white-space: nowrap; }
+.select-actions { display: inline-flex; gap: 6px; margin-left: 8px; align-items: center; }
+.delete-dialog .delete-report { max-height: 320px; margin: 8px 0 0; }
+
+/* Station pause-state badge shown next to the station page title. */
+.station-state-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.station-state-badge.paused { background: #f6d5d5; color: #8a1f1f; }
+.station-state-badge.active { background: #d9ecd9; color: #1f6b2f; }
+
+.delete-dialog .delete-failures { margin: 4px 0 0; padding-left: 18px; }
+.delete-dialog .delete-failures li { font-family: inherit; }

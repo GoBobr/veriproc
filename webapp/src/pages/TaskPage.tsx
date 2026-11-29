@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { useAuth } from "../state/auth";
 import { useFetch, usePoll } from "../state/poll";
+import { DeleteDialog, type DeleteTarget } from "../components/DeleteDialog";
+import { stationHref } from "../state/router";
 import type { PreviewResponse, TreeResponse } from "../api/types";
 
 interface Props {
@@ -49,6 +51,9 @@ export function TaskPage({ instanceID, taskID, initialRetry }: Props) {
   const elapsedTime = String(selectedRun?.elapsed_time ?? "");
   const selectedRunFailure = String(selectedRun?.failure_summary ?? selectedRun?.failure_reason ?? "");
   const canCancel = isOperator && (selectedRunState === "running" || selectedRunState === "queued");
+  // Destructive actions: available for operators regardless of run state —
+  // the console relay cancels non-terminal targets before deleting.
+  const [deleteTargets, setDeleteTargets] = useState<DeleteTarget[] | null>(null);
   // Task-level failure summary (e.g. a fatal preparation error that occurs
   // before any run is created). Surfaced only when no run carries its own
   // failure detail, so we don't duplicate the per-run reason below.
@@ -69,8 +74,30 @@ export function TaskPage({ instanceID, taskID, initialRetry }: Props) {
   // display the previous run's path while the new tree query is in flight.
   useEffect(() => { setWorkingRoot(null); }, [retryIndex]);
 
+  // After a successful delete: a deleted task no longer exists here, so
+  // navigate away — to the station page when known, else the dashboard. A
+  // deleted run stays on the page with the selection cleared and a refresh.
+  const onDeleteDone = () => {
+    if (deleteTargets?.length === 1 && deleteTargets[0].retryIndex === undefined) {
+      const stationID = String(taskQ.data?.station_id ?? "");
+      location.hash = stationID ? stationHref(instanceID, stationID) : "#/";
+      return;
+    }
+    setRetryIndex(null);
+    taskQ.refresh();
+    runsQ.refresh();
+  };
+
   return (
     <div class="task-page">
+      {deleteTargets && (
+        <DeleteDialog
+          instanceID={instanceID}
+          targets={deleteTargets}
+          onClose={() => setDeleteTargets(null)}
+          onDone={onDeleteDone}
+        />
+      )}
       <div class="task-header">
         <div class="task-title-row">
           <h2><span class="task-instance-prefix">{instanceID} / </span>{taskID}</h2>
@@ -100,6 +127,24 @@ export function TaskPage({ instanceID, taskID, initialRetry }: Props) {
               }}
             >
               cancel
+            </button>
+          )}
+          {isOperator && retryIndex !== null && (
+            <button
+              class="secondary small"
+              onClick={() => setDeleteTargets([{ taskID, retryIndex }])}
+              title="Delete the current run (with confirmation preview)"
+            >
+              delete run
+            </button>
+          )}
+          {isOperator && (
+            <button
+              class="secondary small"
+              onClick={() => setDeleteTargets([{ taskID }])}
+              title="Delete the task and all of its runs (with confirmation preview)"
+            >
+              delete task
             </button>
           )}
         </div>

@@ -3,6 +3,7 @@ import { useAuth } from "../state/auth";
 import { useFetch, usePoll } from "../state/poll";
 import { taskHref } from "../state/router";
 import { StationConfigDialog } from "../components/StationConfigDialog";
+import { DeleteDialog, type DeleteTarget } from "../components/DeleteDialog";
 import type { StationRun, StationRunsResponse } from "../api/types";
 
 interface Props {
@@ -92,6 +93,12 @@ export function StationPage({ instanceID, stationID }: Props) {
   const [cursorStack, setCursorStack] = useState<(string | null)[]>([]);
   // Config-dialog visibility (read-only, available to viewers too).
   const [showConfig, setShowConfig] = useState(false);
+  // Select mode + batch destructive actions (operators only, frontend-only
+  // state — selection is scoped to the current page and persists across
+  // client-side sorting).
+  const [selectMode, setSelectMode] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [deleteTargets, setDeleteTargets] = useState<DeleteTarget[] | null>(null);
 
   // Sync page size once UI config is loaded.
   useEffect(() => {
@@ -118,6 +125,9 @@ export function StationPage({ instanceID, stationID }: Props) {
   const data = runsQ.data as StationRunsResponse | null;
   const rawRuns = data?.items ?? [];
   const hasNext = !!data?.next_cursor;
+  // paused is a best-effort field supplied by the gateway via the station
+  // summary; undefined means the state is unknown (badge hidden).
+  const paused = data?.paused;
 
   // Elapsed is a computed field (from jobs, not a DB column), so sorting by
   // it is done client-side within the current page. All other sort columns
@@ -162,6 +172,47 @@ export function StationPage({ instanceID, stationID }: Props) {
     setCursorStack([]);
   };
 
+  const isTerminal = (state: string) =>
+    state === "complete" || state === "failed" || state === "cancelled";
+
+  const runKey = (run: StationRun) => `${run.task_id}/r${run.retry_index}`;
+
+  const toggleSelected = (run: StationRun) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const key = runKey(run);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const allSelected =
+    runs.length > 0 && runs.every((r) => selected.has(runKey(r)));
+
+  const toggleSelectAll = () => {
+    setSelected((prev) =>
+      runs.every((r) => prev.has(runKey(r)))
+        ? new Set()
+        : new Set(runs.map((r) => runKey(r)))
+    );
+  };
+
+  const selectedRuns = useMemo(
+    () => runs.filter((r) => selected.has(runKey(r))),
+    [runs, selected]
+  );
+
+  // Batch cancel: loop per-run cancels over the selected non-terminal runs;
+  // failures are surfaced after the fact via the next refresh.
+  const cancelSelected = async () => {
+    const targets = selectedRuns.filter((r) => !isTerminal(r.state));
+    for (const run of targets) {
+      await client.cancelRun(instanceID, run.task_id, run.retry_index).catch(() => {});
+    }
+    runsQ.refresh();
+  };
+
   const pageTitle = useMemo(
     () => `${instanceID} / ${stationID}`,
     [instanceID, stationID]
@@ -173,24 +224,26 @@ export function StationPage({ instanceID, stationID }: Props) {
         <div class="station-page-title-row">
           <a href="#/" class="back-link">← Dashboard</a>
           <h2>{pageTitle}</h2>
-          {isOperator && (
-            <button
-              class="secondary small"
-              onClick={() => {
-                void client.pauseStation(instanceID, stationID).then(() => runsQ.refresh());
-              }}
+          {paused !== undefined && (
+            <span
+              class={paused ? "station-state-badge paused" : "station-state-badge active"}
+              title={paused ? "station is paused: ready runs are not dispatched" : "station is active"}
             >
-              Pause
-            </button>
+              {paused ? "paused" : "active"}
+            </span>
           )}
           {isOperator && (
             <button
               class="secondary small"
               onClick={() => {
-                void client.unpauseStation(instanceID, stationID).then(() => runsQ.refresh());
+                const op = paused
+                  ? client.unpauseStation(instanceID, stationID)
+                  : client.pauseStation(instanceID, stationID);
+                void op.then(() => runsQ.refresh());
               }}
+              title={paused ? "Resume dispatching of this station's ready runs" : "Stop dispatching this station's ready runs"}
             >
-              Unpause
+              {paused ? "▶ Resume" : "⏸ Pause"}
             </button>
           )}
           <button
@@ -200,6 +253,45 @@ export function StationPage({ instanceID, stationID }: Props) {
           >
             Config
           </button>
+          {isOperator && (
+            <button
+              class="secondary small"
+              onClick={() => {
+                setSelected(new Set());
+                setSelectMode((v) => !v);
+              }}
+            >
+              {selectMode ? "Done" : "Select"}
+            </button>
+          )}
+          {isOperator && selectMode && (
+            <span class="select-actions">
+              <button
+                class="secondary small"
+                disabled={selectedRuns.length === 0}
+                onClick={() => void cancelSelected()}
+                title="Cancel every selected non-terminal run"
+              >
+                cancel selected ({selectedRuns.filter((r) => !isTerminal(r.state)).length})
+              </button>
+              <button
+                class="danger small"
+                disabled={selectedRuns.length === 0}
+                onClick={() =>
+                  setDeleteTargets(
+                    selectedRuns.map((r) => ({
+                      taskID: r.task_id,
+                      retryIndex: r.retry_index,
+                      runID: r.run_id,
+                    }))
+                  )
+                }
+                title="Delete every selected run (with confirmation preview)"
+              >
+                delete selected ({selectedRuns.length})
+              </button>
+            </span>
+          )}
         </div>
         {runsQ.error && <div class="degraded-msg">error: {runsQ.error.message}</div>}
       </div>
@@ -212,6 +304,15 @@ export function StationPage({ instanceID, stationID }: Props) {
         />
       )}
 
+      {deleteTargets && (
+        <DeleteDialog
+          instanceID={instanceID}
+          targets={deleteTargets}
+          onClose={() => setDeleteTargets(null)}
+          onDone={() => runsQ.refresh()}
+        />
+      )}
+
       <div class="station-table-wrap">
         {runs.length === 0 && !runsQ.loading ? (
           <div class="station-empty">No runs found for this station.</div>
@@ -219,6 +320,16 @@ export function StationPage({ instanceID, stationID }: Props) {
           <table class="station-table">
             <thead>
               <tr>
+                {selectMode && (
+                  <th class="select-col">
+                    <input
+                      type="checkbox"
+                      aria-label="select all runs on this page"
+                      checked={allSelected}
+                      onChange={toggleSelectAll}
+                    />
+                  </th>
+                )}
                 <th
                   class={sortCol === "task_id" ? "sort-active" : "sortable"}
                   onClick={() => toggleSort("task_id")}
@@ -245,15 +356,36 @@ export function StationPage({ instanceID, stationID }: Props) {
                 >
                   Status {sortCol === "run_id" && (sortDir === "ASC" ? "▲" : "▼")}
                 </th>
+                {isOperator && <th class="actions-col">Actions</th>}
               </tr>
             </thead>
             <tbody>
               {runs.map((run) => {
                 const kind = stateToKind(run.state);
                 const ref = run.run_ref || `${run.task_id}/r${run.retry_index}`;
+                const terminal = isTerminal(run.state);
                 return (
                   <tr key={run.run_id}>
-                    <td class="run-id-cell">{ref}</td>
+                    {selectMode && (
+                      <td class="select-col">
+                        <input
+                          type="checkbox"
+                          aria-label={`select ${ref}`}
+                          checked={selected.has(runKey(run))}
+                          onChange={() => toggleSelected(run)}
+                        />
+                      </td>
+                    )}
+                    <td class="run-id-cell">
+                      <a
+                        href={taskHref(instanceID, run.task_id, run.retry_index)}
+                        target="_blank"
+                        rel="noopener"
+                        title="open task page for this run"
+                      >
+                        {ref}
+                      </a>
+                    </td>
                     <td class="mono">{fmtTime(run.created_at)}</td>
                     <td class="mono working-root-cell" title={run.working_root || ""}>
                       {run.working_root || "—"}
@@ -272,6 +404,33 @@ export function StationPage({ instanceID, stationID }: Props) {
                         {run.state}
                       </button>
                     </td>
+                    {isOperator && (
+                      <td class="actions-col">
+                        <button
+                          class="secondary small row-cancel"
+                          disabled={terminal}
+                          title={terminal ? "nothing to cancel" : "cancel this run"}
+                          onClick={() =>
+                            void client
+                              .cancelRun(instanceID, run.task_id, run.retry_index)
+                              .then(() => runsQ.refresh())
+                          }
+                        >
+                          Cancel
+                        </button>{" "}
+                        <button
+                          class="icon-btn row-delete"
+                          title="delete this run"
+                          onClick={() =>
+                            setDeleteTargets([
+                              { taskID: run.task_id, retryIndex: run.retry_index, runID: run.run_id },
+                            ])
+                          }
+                        >
+                          🗑
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 );
               })}

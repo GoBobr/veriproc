@@ -45,6 +45,14 @@ type UpstreamClient interface {
 	ListRunArtifacts(ctx context.Context, runID string) (map[string]any, error)
 	ListRunLogs(ctx context.Context, runID string) (map[string]any, error)
 	CancelRun(ctx context.Context, runID string, body map[string]any) (map[string]any, error)
+	// DeleteRun issues the upstream run deletion (DELETE /api/v1/runs/{run_id})
+	// returning the cleaner report. dryRun reports what would be removed
+	// without deleting; the console never requests cascade deletion.
+	DeleteRun(ctx context.Context, runID string, dryRun bool) (map[string]any, error)
+	// DeleteTask issues the upstream task deletion (DELETE /api/v1/tasks/{task_id},
+	// task plus its runs) returning the cleaner report, with the same
+	// dry-run and non-cascade semantics as DeleteRun.
+	DeleteTask(ctx context.Context, taskID string, dryRun bool) (map[string]any, error)
 }
 
 // relayTokenKey carries the per-request upstream credential chosen by the
@@ -320,6 +328,10 @@ type RunsListResponse struct {
 	NextCursor string            `json:"next_cursor,omitempty"`
 	Ordering   string            `json:"ordering"`
 	Filters    map[string]string `json:"filters"`
+	// Paused carries the station's paused state for station-scoped run
+	// lists. It is a pointer so non-station callers (cancel-all sweeps,
+	// deletes) omit it instead of reporting a misleading false.
+	Paused     *bool             `json:"paused,omitempty"`
 }
 
 func (c *HTTPUpstreamClient) ListRuns(ctx context.Context, query url.Values) (RunsListResponse, error) {
@@ -392,6 +404,31 @@ func (c *HTTPUpstreamClient) CancelRun(ctx context.Context, runID string, body m
 	var out map[string]any
 	err := c.do(ctx, "POST", "/api/v1/runs/"+url.PathEscape(runID)+"/cancel", nil, body, &out)
 	return out, err
+}
+
+// DeleteRun issues the upstream run deletion. The cascade flag is never
+// set: the console exposes non-cascade deletion only (CLI keeps the full
+// surface). dryRun passes ?dry_run=true so callers can preview the report.
+func (c *HTTPUpstreamClient) DeleteRun(ctx context.Context, runID string, dryRun bool) (map[string]any, error) {
+	var out map[string]any
+	err := c.do(ctx, http.MethodDelete, "/api/v1/runs/"+url.PathEscape(runID), dryRunQuery(dryRun), nil, &out)
+	return out, err
+}
+
+// DeleteTask issues the upstream task deletion (task plus its runs).
+func (c *HTTPUpstreamClient) DeleteTask(ctx context.Context, taskID string, dryRun bool) (map[string]any, error) {
+	var out map[string]any
+	err := c.do(ctx, http.MethodDelete, "/api/v1/tasks/"+url.PathEscape(taskID), dryRunQuery(dryRun), nil, &out)
+	return out, err
+}
+
+// dryRunQuery builds the query for upstream deletion calls. It never sets
+// cascade: the console is non-cascade only.
+func dryRunQuery(dryRun bool) url.Values {
+	if !dryRun {
+		return nil
+	}
+	return url.Values{"dry_run": []string{"true"}}
 }
 
 // ResolveRunByTaskAndRetry returns the upstream run matching (task_id,
