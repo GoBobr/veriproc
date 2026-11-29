@@ -147,12 +147,40 @@ veriproc logs <run_ref>
 ## 8.7 `cancel` and `promote`
 
 ```bash
-veriproc cancel <run_ref> [--reason "<text>"] [--yes]
+veriproc cancel [--yes] [--reason "<text>"] (--station <station_id> | <run_ref>)
 veriproc promote <run_ref> --reason "<text>"
 ```
 
-- `cancel` requests cancellation of an active run (`--yes` skips confirmation). Whether the
-  job is actually stopped depends on executor support.
+- `cancel` requests cancellation of an active run. Whether the job is actually stopped
+  depends on executor support.
+- `cancel --station <station_id>` sweeps the station: every non-terminal run
+  (`running`, `queued`, …) is cancelled sequentially, following list pagination. Terminal
+  runs (`complete`, `failed`, `cancelled`) are skipped. `--reason`, when given, is passed
+  to every cancellation request. A station with no non-terminal runs prints
+  `nothing to cancel` and exits `0`.
+
+**Confirmation policy.** Both forms ask for confirmation before issuing any request:
+
+- When stdin is a terminal, the CLI prompts `cancel …? [y/N]` identifying the run
+  (run id, and state when known) or the sweep's station and non-terminal run count.
+  Answering `n` or pressing `Ctrl-D` prints `aborted` to stderr and exits `0` with no
+  request issued. The default answer is **No** — plain `Enter` aborts.
+- `--yes` skips the prompt entirely.
+- When stdin is not a terminal (scripts, pipes) and `--yes` is absent, the command
+  refuses with a usage error (exit `2`).
+
+**Sweep outcomes and exit codes.** Each swept run is reported as `accepted` (cancel
+requested) or `completed` (run already terminal when the cancel landed); per-run
+failures are printed to stderr and do **not** abort the sweep. The exit code reflects the
+worst per-run outcome:
+
+| Outcome | Exit code |
+|---|---|
+| all runs cancelled | `0` |
+| nothing to cancel | `0` |
+| at least one run's cancel rejected with HTTP 409 | `5` (conflict) |
+| at least one run's cancel failed otherwise | mapped from the HTTP status (e.g. `7` unavailable, `6` auth) |
+
 - `promote` forces a `duplicate` run to become canonical (reason required), routing it
   downstream. Use when a duplicate's outputs should supersede the original.
 

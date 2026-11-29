@@ -2,6 +2,7 @@ import { useState } from "preact/hooks";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { SubmitDialog } from "./SubmitDialog";
 import { PushDownstreamDialog } from "./PushDownstreamDialog";
+import { DeleteDialog } from "./DeleteDialog";
 import { useAuth } from "../state/auth";
 import { taskHref, stationHref } from "../state/router";
 import type { DashboardSlot, DashboardStationRow } from "../api/types";
@@ -25,6 +26,7 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [showSubmit, setShowSubmit] = useState(false);
   const [pushTask, setPushTask] = useState<{ taskID: string; targetStationID: string; force: boolean } | null>(null);
+  const [deleteTaskID, setDeleteTaskID] = useState<string | null>(null);
   const isOperator = session?.role === "operator";
   // The server may send null for a collection; normalize once so every use
   // below (rendering and menu construction) is null-safe.
@@ -53,6 +55,19 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
         label: "Submit task…",
         onClick: () => setShowSubmit(true),
       });
+      // Cancel-all sweeps the station's non-terminal runs via the gateway;
+      // the pause state is deliberately never touched.
+      if (row.running_count + row.queued_count > 0) {
+        items.push({
+          label: "Cancel all running",
+          onClick: () => {
+            void client
+              .cancelAllRuns(instanceID, row.station_id)
+              .then(onChanged)
+              .catch(() => {}); // gateway errors surface via health refresh
+          },
+        });
+      }
       if (row.counts.failure > 0 || slots.some((slot) => slot.kind === "failed" || slot.kind === "cancelled")) {
         items.push({
           label: "Hide all failed",
@@ -80,6 +95,12 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
     if (!isOperator) {
       items.push({ label: "Read-only (viewer)", onClick: () => {}, disabled: true });
     } else {
+      // Delete is offered for every non-empty box regardless of run state:
+      // the console relay cancels non-terminal runs before deleting.
+      items.push({
+        label: "Delete task…",
+        onClick: () => setDeleteTaskID(slot.task_id!),
+      });
       if (slot.kind === "running" || slot.kind === "queued") {
         items.push({
           label: "Cancel run",
@@ -187,6 +208,14 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
             await client.submitTask(instanceID, stationID, body);
             onChanged();
           }}
+        />
+      )}
+      {deleteTaskID && (
+        <DeleteDialog
+          instanceID={instanceID}
+          targets={[{ taskID: deleteTaskID }]}
+          onClose={() => setDeleteTaskID(null)}
+          onDone={onChanged}
         />
       )}
     </div>

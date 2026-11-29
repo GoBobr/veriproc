@@ -206,6 +206,50 @@ summary lists the 200 most recent runs per station, so much older completions ma
 absent from the slot rows entirely (their count is still reflected in the interval
 counters), and operator-acknowledged (hidden) completed runs remain hidden.
 
+**Slot semantics.** Since v0.7.0 the dashboard is **task-centric**: each coloured box
+represents a *task*, showing the status of its **latest run** (highest `retry_index`;
+ties resolved to the newest run, a real run over a run-less failed task). A retried task
+therefore occupies one box, not one per attempt. The gateway de-duplicates the upstream
+slot occupants and requests a raised occupant cap (at least 100) so the latest run per
+task is visible even on busy stations.
+
+**Dashboard row actions (operators).** Right-clicking a **station label** opens the
+station menu, which additionally offers **Cancel all running** whenever the station has
+non-terminal work (`running` + `queued` > 0). It calls the cancel-all endpoint below and
+does **not** touch the pause state:
+
+```
+POST /api/console/instances/{instance_id}/stations/{station_id}/cancel-all
+```
+
+The gateway pages through the station's runs, cancels each non-terminal run sequentially
+(with an optional `"reason"` body passed through to every cancellation), and returns
+`{cancelled, skipped, failed}` with per-run task/retry identity. Runs that are already
+terminal — including those that reached a terminal state racing with the sweep, surfaced
+as an upstream `409` — are reported as *skipped*, not failures. One audit entry
+(`cancel_all`) records the counts.
+
+Right-clicking a **task box** additionally offers **Delete task…** for every non-empty
+box regardless of run state. It opens the delete confirmation dialog (see §10.7).
+
+### Delete endpoints
+
+```
+DELETE /api/console/instances/{instance_id}/tasks/{task_id}[?dry_run=true]
+DELETE /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}[?dry_run=true]
+```
+
+These relay the upstream cleaner for a task or a single run (identified by the stable
+console identity `task_id`/`retry_index`) and are operator-only. `dry_run=true` returns
+the deletion preview (counts, task/run IDs, working roots) without deleting anything.
+
+The console never requests **cascade** deletion. A confirmed deletion of non-terminal
+targets first **cancels** them and waits (bounded to a two-minute window per run, polled
+every 2 s) for a terminal state before deleting: if a cancellation is refused or the
+window expires, nothing is deleted and a `409` (`cancellation_failed`) is returned naming
+the run that would not settle. Successful deletions are audited as `delete_task` /
+`delete_run`, with a note when runs had to be cancelled first.
+
 ### Station activity endpoint
 
 ```
@@ -250,6 +294,7 @@ that station.
 | **Created** | Run creation timestamp. |
 | **Working Root** | The run's working root directory path. |
 | **Status** | Coloured status button. Clicking opens the task detail page in a new tab. |
+| **Actions** | Operator-only row actions (see below). |
 
 ### Sorting
 
@@ -292,3 +337,54 @@ credential) are redacted as `[REDACTED]`.
 
 The dialog fetches `GET /api/console/instances/{instance_id}/stations/{station_id}/config`,
 which the gateway proxies from the upstream `GET /api/v1/stations/{station_id}/config` endpoint.
+
+## 10.7 Destructive operations in the UI
+
+All destructive operations are operator-only and go through the delete confirmation dialog.
+
+### Delete confirmation dialog
+
+Every delete (task box menu, station page trash bin, task page buttons) first opens a
+modal dialog that fetches the **dry-run preview** from the gateway: per-table counts
+(tasks, runs, jobs, artifacts, …), the affected task and run IDs, working roots to be
+removed, and any filesystem errors. Long lists are abbreviated (`… +n more`). The
+**Delete** button stays disabled until the preview loads; a failed preview or a failed
+confirmation surfaces the error in the dialog. A confirmed deletion may take a while for
+non-terminal targets — the relay cancels them first and waits for them to settle — and
+the dialog shows a busy state (`Deleting…`) meanwhile.
+
+### Station activity page row actions
+
+Each run row has an **Actions** column (operators only):
+
+- **Cancel** — enabled only for non-terminal runs (grayed for `complete`, `failed`,
+  `cancelled`).
+- **🗑 Delete** — available for **every** run regardless of state; opens the delete
+  confirmation dialog pre-filled for that run. Non-terminal runs are cancelled first by
+  the relay (see §10.5).
+
+### Select mode
+
+The **Select** button next to **Config** toggles a checkbox column (operators only):
+
+- **Select all / unselect all** via the header checkbox, scoped to the current page; the
+  selection persists across client-side sorting within the page.
+- While active, a separate button group appears: **cancel selected** (loops per-run
+  cancels over the selected non-terminal runs) and **delete selected** (one aggregated
+  delete dialog merging the per-run dry-run reports; deletions run sequentially and
+  partial failures are surfaced).
+- Leaving select mode (**Done**) clears the selection.
+
+### Task page
+
+The task detail page header offers, next to **cancel**:
+
+- **delete run** — deletes the currently selected run (confirmation dialog; on success
+  the run list is refreshed and the selection cleared).
+- **delete task** — deletes the whole task with all of its runs. On success the page
+  navigates to the station activity page when the task's `station_id` is known, else to
+  the dashboard.
+
+Both are available in any run state; non-terminal targets are cancelled first by the
+relay, exactly as the CLI `veriproc task delete` / `run delete` behaviour and the
+confirmation preview describe.

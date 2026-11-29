@@ -95,6 +95,7 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		// Handle /cancel and /promote sub-paths for known runs.
 		if strings.HasSuffix(path, "/cancel") && r.Method == http.MethodPost {
 			id := strings.TrimSuffix(path, "/cancel")
+			f.cancelHits[id]++
 			if id == "run-internal-001" {
 				writeJSON(w, 200, map[string]any{"run_id": id, "state": "cancelled", "accepted": true, "cancellation_complete": true})
 				return

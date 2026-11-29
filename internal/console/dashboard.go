@@ -62,6 +62,11 @@ type DashboardInstance struct {
 // hidden-run set into the UI-oriented row representation expected by the
 // frontend. The expansion is pure: same inputs → same output.
 //
+// Occupancy is task-centric: the row renders at most one non-empty box per
+// task, reflecting the task's latest run (highest retry index, ties broken
+// by the newer terminal time), so retried tasks cannot crowd out other
+// tasks within the visible slot count.
+//
 // Ordering rule:
 //  1. running, alphabetical by task ID
 //  2. completed (within visibility timeout), alphabetical by task ID
@@ -97,8 +102,10 @@ func ExpandStationRow(
 	}
 
 	var running, completed, queued, failed []DashboardSlot
-	for _, s := range summary.Slots {
+	for _, s := range dedupeLatestRunPerTask(summary.Slots) {
 		// Filter out hidden runs (console-local acknowledgment): failed, cancelled, or completed.
+		// The key refers to the task's latest run: hiding it hides the task's
+		// box entirely (older runs are never shown once superseded).
 		key := HiddenRunKey{InstanceID: instanceID, StationID: summary.StationID, TaskID: s.TaskID, RetryIndex: s.RetryIndex}
 		if _, isHidden := hidden[key]; isHidden && (s.Kind == "failed" || s.Kind == "cancelled" || s.Kind == "completed") {
 			continue
@@ -163,6 +170,53 @@ func ExpandStationRow(
 	}
 	row.Slots = ordered
 	return row
+}
+
+// dedupeLatestRunPerTask collapses run-derived summary slots to one occupant
+// per task, keeping the task's latest run: the highest retry index wins, with
+// ties broken by the newer terminal time (slots without terminal times sort
+// older than those with them). Input order is otherwise preserved so the
+// upstream pool ordering (running, completed, queued, failed) stays intact.
+// Occupants without a task ID pass through untouched.
+func dedupeLatestRunPerTask(slots []SummarySlot) []SummarySlot {
+	idx := make(map[string]int, len(slots))
+	out := make([]SummarySlot, 0, len(slots))
+	for _, s := range slots {
+		if s.TaskID == "" {
+			out = append(out, s)
+			continue
+		}
+		i, seen := idx[s.TaskID]
+		if !seen {
+			idx[s.TaskID] = len(out)
+			out = append(out, s)
+			continue
+		}
+		if newestRun(s, out[i]) {
+			out[i] = s
+		}
+	}
+	return out
+}
+
+// newestRun reports whether a represents a later run of the same task than b.
+// Ties on retry index fall back to the newer terminal time; a real run
+// (non-empty run_id) supersedes a synthetic runless-failed slot, which never
+// carries one.
+func newestRun(a, b SummarySlot) bool {
+	if a.RetryIndex != b.RetryIndex {
+		return a.RetryIndex > b.RetryIndex
+	}
+	switch {
+	case a.TerminalAt == nil && b.TerminalAt == nil:
+		return a.RunID != "" && b.RunID == ""
+	case a.TerminalAt == nil:
+		return false
+	case b.TerminalAt == nil:
+		return true
+	default:
+		return a.TerminalAt.After(*b.TerminalAt)
+	}
 }
 
 // BuildInstanceDashboard fetches the upstream station summary and produces

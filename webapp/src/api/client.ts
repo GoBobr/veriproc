@@ -1,4 +1,6 @@
 import type {
+  CancelAllResult,
+  CleanReport,
   DashboardInstance,
   Identity,
   InstancesResponse,
@@ -148,6 +150,32 @@ export class ConsoleClient {
       "POST",
       `/api/console/instances/${enc(instanceID)}/tasks/${enc(taskID)}/runs/${retryIndex}/cancel`,
       {}
+    );
+
+  // cancelAllRuns sweeps every non-terminal run on a station. The gateway
+  // issues the per-run cancels; the pause state is never modified.
+  cancelAllRuns = (instanceID: string, stationID: string, reason?: string) =>
+    this.send<CancelAllResult>(
+      "POST",
+      `/api/console/instances/${enc(instanceID)}/stations/${enc(stationID)}/cancel-all`,
+      reason ? { reason } : {}
+    );
+
+  deleteTask = (instanceID: string, taskID: string, dryRun = false): Promise<CleanReport> =>
+    this.send(
+      "DELETE",
+      `/api/console/instances/${enc(instanceID)}/tasks/${enc(taskID)}${dryRun ? "?dry_run=true" : ""}`
+    );
+
+  deleteRun = (
+    instanceID: string,
+    taskID: string,
+    retryIndex: number,
+    dryRun = false
+  ): Promise<CleanReport> =>
+    this.send(
+      "DELETE",
+      `/api/console/instances/${enc(instanceID)}/tasks/${enc(taskID)}/runs/${retryIndex}${dryRun ? "?dry_run=true" : ""}`
     );
 
   hideRun = (instanceID: string, taskID: string, retryIndex: number, stationID: string) =>

@@ -153,9 +153,41 @@ export interface StationRunsResponse {
   next_cursor?: string;
   ordering: string;
   filters: Record<string, string>;
+  paused?: boolean;
 }
 
 // --- Station config view types ---
+
+// CleanReport mirrors the upstream cleaner report served by the delete
+// relays (and produced in dry-run previews). See internal/cleaner.
+export interface CleanReport {
+  dry_run?: boolean;
+  counts?: Record<string, number>;
+  task_ids?: string[] | null;
+  run_ids?: string[] | null;
+  working_roots?: string[] | null;
+  working_roots_removed?: number;
+  filesystem_errors?: string[] | null;
+}
+
+// CancelAllResult mirrors the station cancel-all sweep response.
+export interface CancelAllResult {
+  station_id: string;
+  cancelled: number;
+  skipped: number;
+  failed: number;
+  cancelled_runs?: CancelAllRunStatus[] | null;
+  skipped_runs?: CancelAllRunStatus[] | null;
+  failed_runs?: CancelAllRunStatus[] | null;
+}
+
+export interface CancelAllRunStatus {
+  run_id: string;
+  task_id: string;
+  retry_index: number;
+  state: string;
+  reason?: string;
+}
 
 // StationConfigResponse mirrors the resolved station configuration served by
 // GET /api/console/instances/{id}/stations/{sid}/config (proxied from the

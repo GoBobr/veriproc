@@ -21,6 +21,13 @@ type Gateway struct {
 	logger    zerolog.Logger
 	instances map[string]*upstreamInstance
 	now       func() time.Time
+	// deleteWait bounds how long a confirmed deletion waits for cancelled
+	// non-terminal runs to reach a terminal state before giving up without
+	// deleting. Tests tighten it to exercise the expiry path.
+	deleteWait time.Duration
+	// deletePoll is the interval between run-state polls while waiting for
+	// a cancellation to complete.
+	deletePoll time.Duration
 	// profile is the shared access-profile source used to authenticate
 	// console users. Nil when no profile is configured, in which case the
 	// legacy console-local token table applies.
@@ -86,6 +93,31 @@ type Options struct {
 	Now func() time.Time
 }
 
+// upstreamFetchSlotCap computes the occupant cap requested from the upstream
+// station summary: the visible slot count raised to at least
+// summaryFetchSlotFloor, so run-level occupants can be deduplicated to one
+// box per task without hiding other tasks.
+func upstreamFetchSlotCap(visibleSlotCount int) int {
+	if visibleSlotCount <= 0 {
+		visibleSlotCount = 12
+	}
+	if visibleSlotCount < summaryFetchSlotFloor {
+		return summaryFetchSlotFloor
+	}
+	return visibleSlotCount
+}
+
+// summaryFetchSlotFloor is the minimum occupant cap requested from upstream
+// station summaries. See upstreamFetchSlotCap.
+const summaryFetchSlotFloor = 100
+
+// Delete orchestration defaults: how long a confirmed deletion waits for
+// cancelled runs to settle, and how often the run state is polled meanwhile.
+const (
+	defaultDeleteWaitWindow   = 2 * time.Minute
+	defaultDeletePollInterval = 2 * time.Second
+)
+
 // NewGateway constructs a Gateway. The supplied DB must already be migrated
 // and the supplied Config must already be validated.
 func NewGateway(opts Options) (*Gateway, error) {
@@ -96,10 +128,13 @@ func NewGateway(opts Options) (*Gateway, error) {
 		return nil, errors.New("console: missing db")
 	}
 	if opts.NewClient == nil {
-		slotCap := 12
-		if opts.Config.UI.VisibleSlotCount > 0 {
-			slotCap = opts.Config.UI.VisibleSlotCount
-		}
+		// The upstream summary is run-derived while the dashboard renders one
+		// box per task: request a fetch cap strictly larger than the visible
+		// slot count so multiple runs of one task cannot crowd out other
+		// tasks before console-side deduplication. The floor (100) covers
+		// stations with more tasks than visible slots; the upstream run page
+		// is bounded at 200, which caps the effective fetch size anyway.
+		slotCap := upstreamFetchSlotCap(opts.Config.UI.VisibleSlotCount)
 		opts.NewClient = func(inst InstanceConfig) (UpstreamClient, error) {
 			cl, err := NewHTTPUpstreamClient(inst)
 			if err != nil {
@@ -113,11 +148,13 @@ func NewGateway(opts Options) (*Gateway, error) {
 		opts.Now = func() time.Time { return time.Now().UTC() }
 	}
 	g := &Gateway{
-		cfg:       opts.Config,
-		db:        opts.DB,
-		logger:    opts.Logger,
-		now:       opts.Now,
-		instances: map[string]*upstreamInstance{},
+		cfg:        opts.Config,
+		db:         opts.DB,
+		logger:     opts.Logger,
+		now:        opts.Now,
+		deleteWait: defaultDeleteWaitWindow,
+		deletePoll: defaultDeletePollInterval,
+		instances:  map[string]*upstreamInstance{},
 	}
 	if opts.Config.Auth.ProfilePath != "" {
 		src, err := accessprofile.NewSource(opts.Config.Auth.ProfilePath, accessprofile.Options{
