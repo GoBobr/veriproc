@@ -1,9 +1,11 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -162,6 +164,173 @@ func TestSlurmExecutorDockerWrapperEntrypoint(t *testing.T) {
 	imgIdx := strings.Index(content, "'registry.example.test/ipf:latest'")
 	if epIdx == -1 || imgIdx == -1 || epIdx > imgIdx {
 		t.Fatalf("expected --entrypoint before image ref in wrapper:\n%s", content)
+	}
+}
+
+func TestSlurmExecutorDockerWrapperMemoryCap(t *testing.T) {
+	runner := &fakeRunner{fn: func(string, ...string) (string, string, error) { return "67892\n", "", nil }}
+	dir := t.TempDir()
+	e := NewSlurmExecutorWithRunner(SlurmConfig{
+		Type:          SlurmDocker,
+		SubmitCommand: "sbatch",
+		QueryCommand:  "sacct",
+	}, runner, nil)
+	_, err := e.Submit(context.Background(), JobDescription{
+		RunID:       "run-mem",
+		TaskID:      "task-mem",
+		RunRef:      "task-mem/r0",
+		StationID:   "station-mem",
+		WorkingRoot: dir,
+		Executable:  "/work/run.sh",
+		WindowStart: time.Unix(0, 0).UTC(),
+		WindowEnd:   time.Unix(1, 0).UTC(),
+		Container:   ContainerConfig{Image: "registry.example.test/proc:latest"},
+		Resources:   ResourceRequest{MemGB: 80},
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	wrapper, err := os.ReadFile(filepath.Join(dir, ".veriproc", "slurm-wrapper.sh"))
+	if err != nil {
+		t.Fatalf("read wrapper: %v", err)
+	}
+	content := string(wrapper)
+	if !strings.Contains(content, "--memory=80G") {
+		t.Fatalf("docker wrapper missing --memory=80G:\n%s", content)
+	}
+	// The memory cap must precede the mounts and the image ref on the docker
+	// run line (it is a flag, so it must not come after the image).
+	memIdx := strings.Index(content, "--memory=80G")
+	imgIdx := strings.Index(content, "'registry.example.test/proc:latest'")
+	if memIdx == -1 || imgIdx == -1 || memIdx > imgIdx {
+		t.Fatalf("expected --memory=80G before image ref in wrapper:\n%s", content)
+	}
+
+	// Source of truth: sbatch must request the identical value.
+	sbatchHas := contains(runner.calls[0].args, "--mem=80G")
+	if !sbatchHas {
+		t.Fatalf("sbatch args missing --mem=80G: %v", runner.calls[0].args)
+	}
+}
+
+func TestSlurmExecutorDockerWrapperNoMemoryCapWhenMemGBZero(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		machine ResourceRequest
+	}{
+		{"zero mem_gb", ResourceRequest{MemGB: 0}},
+		{"unset mem_gb", ResourceRequest{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{fn: func(string, ...string) (string, string, error) { return "67893\n", "", nil }}
+			dir := t.TempDir()
+			e := NewSlurmExecutorWithRunner(SlurmConfig{
+				Type:          SlurmDocker,
+				SubmitCommand: "sbatch",
+				QueryCommand:  "sacct",
+			}, runner, nil)
+			_, err := e.Submit(context.Background(), JobDescription{
+				RunID:       "run-nomem",
+				TaskID:      "task-nomem",
+				RunRef:      "task-nomem/r0",
+				StationID:   "station-nomem",
+				WorkingRoot: dir,
+				Executable:  "/work/run.sh",
+				WindowStart: time.Unix(0, 0).UTC(),
+				WindowEnd:   time.Unix(1, 0).UTC(),
+				Container:   ContainerConfig{Image: "registry.example.test/proc:latest"},
+				Resources:   tc.machine,
+			})
+			if err != nil {
+				t.Fatalf("Submit: %v", err)
+			}
+			wrapper, err := os.ReadFile(filepath.Join(dir, ".veriproc", "slurm-wrapper.sh"))
+			if err != nil {
+				t.Fatalf("read wrapper: %v", err)
+			}
+			if strings.Contains(string(wrapper), "--memory") {
+				t.Fatalf("docker wrapper must not set --memory when mem_gb is unset/zero:\n%s", string(wrapper))
+			}
+			for _, call := range runner.calls {
+				if contains(call.args, "--mem=0G") {
+					t.Fatalf("sbatch must not request --mem=0G: %v", call.args)
+				}
+			}
+		})
+	}
+}
+
+// TestSlurmExecutorDockerWrapperPropagatesContainerOOMExit executes the
+// rendered wrapper with a stub docker that mimics a container killed by the
+// cgroup OOM handler (docker run exits 137). The wrapper must fail loudly:
+// exit 137 itself and record it in the .exit_code marker so the run finishes
+// as failed instead of hanging.
+func TestSlurmExecutorDockerWrapperPropagatesContainerOOMExit(t *testing.T) {
+	runner := &fakeRunner{fn: func(string, ...string) (string, string, error) { return "67894\n", "", nil }}
+	dir := t.TempDir()
+	e := NewSlurmExecutorWithRunner(SlurmConfig{
+		Type:          SlurmDocker,
+		SubmitCommand: "sbatch",
+		QueryCommand:  "sacct",
+	}, runner, nil)
+	_, err := e.Submit(context.Background(), JobDescription{
+		RunID:       "run-oom",
+		TaskID:      "task-oom",
+		RunRef:      "task-oom/r0",
+		StationID:   "station-oom",
+		WorkingRoot: dir,
+		Executable:  "/work/run.sh",
+		WindowStart: time.Unix(0, 0).UTC(),
+		WindowEnd:   time.Unix(1, 0).UTC(),
+		Container:   ContainerConfig{Image: "registry.example.test/proc:latest"},
+		Resources:   ResourceRequest{MemGB: 8},
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	wrapperPath := filepath.Join(dir, ".veriproc", "slurm-wrapper.sh")
+	wrapper, err := os.ReadFile(wrapperPath)
+	if err != nil {
+		t.Fatalf("read wrapper: %v", err)
+	}
+	if !strings.Contains(string(wrapper), "--memory=8G") {
+		t.Fatalf("docker wrapper missing --memory=8G:\n%s", string(wrapper))
+	}
+
+	// Stub docker: "run" simulates an OOM-killed container (exit 137); every
+	// other subcommand (ps in the cleanup trap, stop) succeeds silently.
+	stubDir := filepath.Join(dir, "stub-bin")
+	if err := os.MkdirAll(stubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then exit 137; fi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(stubDir, "docker"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("bash", wrapperPath)
+	cmd.Env = append(os.Environ(), "PATH="+stubDir+":"+os.Getenv("PATH"))
+	var out, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errBuf
+	runErr := cmd.Run()
+	exitCode := 0
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			t.Fatalf("run wrapper: %v", runErr)
+		}
+	}
+	if exitCode != 137 {
+		t.Fatalf("wrapper exit code = %d, want 137 (stderr: %s)", exitCode, errBuf.String())
+	}
+	marker, err := os.ReadFile(filepath.Join(dir, ".exit_code"))
+	if err != nil {
+		t.Fatalf("read .exit_code: %v", err)
+	}
+	if strings.TrimSpace(string(marker)) != "137" {
+		t.Fatalf(".exit_code = %q, want 137", string(marker))
 	}
 }
 

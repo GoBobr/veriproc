@@ -90,7 +90,7 @@ downstream:
 | `execution` | `mode` | Executor type to use (`local`, `stub`, `slurm-native`, `slurm-docker`). If omitted, `executor.default` is used. |
 | `execution` | `executable` | Program/script to run, relative to the station directory or absolute. |
 | `execution` | `args` | Optional argument list; context references are resolved per element. |
-| `execution` | `resources` / `slurm` / `container` | Optional per-station execution hints for SLURM/Docker. `container.entrypoint` (see below) overrides the image ENTRYPOINT. |
+| `execution` | `resources` / `slurm` / `container` | Optional per-station execution hints for SLURM/Docker. `container.entrypoint` (see below) overrides the image ENTRYPOINT. `resources.mem_gb` becomes both the `sbatch --mem` request and, in `slurm-docker` mode, the run container's hard `docker run --memory` limit; when omitted or zero, the container runs unlimited. |
 | `joborder` | `format` | `none` (no file), `yaml`, `json`, or `toml`. |
 | `joborder` | `name` | Output filename for the job order in the working root. |
 | `joborder` | `include` | Station-provided fields placed at the **root** of the job order. |

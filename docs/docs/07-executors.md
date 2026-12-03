@@ -9,13 +9,13 @@ environment they inject, and SLURM specifics.
 
 Every executor implements a small interface:
 
-| Operation | Purpose |
-|-----------|---------|
-| `Type()` | Returns the executor type name (`local`, `stub`, `slurm-native`, `slurm-docker`). |
-| `Submit(JobDescription)` | Submit a job; returns a scheduler submission id. |
-| `Poll(id)` | Return the current job status. |
-| `Cancel(id)` | Request cancellation (optional; not all executors support it). |
-| `SupportsCancellation()` | Whether `Cancel` is meaningful. |
+| Operation                  | Purpose                                                                                   |
+| -------------------------- | ----------------------------------------------------------------------------------------- |
+| `Type()`                 | Returns the executor type name (`local`, `stub`, `slurm-native`, `slurm-docker`). |
+| `Submit(JobDescription)` | Submit a job; returns a scheduler submission id.                                          |
+| `Poll(id)`               | Return the current job status.                                                            |
+| `Cancel(id)`             | Request cancellation (optional; not all executors support it).                            |
+| `SupportsCancellation()` | Whether `Cancel` is meaningful.                                                         |
 
 The daemon builds a **registry** mapping type names to instances from the `executor`
 config. The dispatcher looks up the right executor per run.
@@ -85,18 +85,18 @@ on the generated job order.
 At submission the executor injects a fixed set of `VERIPROC_*` environment variables into
 the job, plus any operator-defined `execution_env` variables.
 
-| Variable | Value |
-|----------|-------|
-| `VERIPROC_WORKING_ROOT` | Absolute path of the run's working root. |
-| `VERIPROC_TASK_ID` | Task identifier. |
-| `VERIPROC_RETRY_INDEX` | Retry index (decimal). |
-| `VERIPROC_RUN_REF` | `"<task_id>/r<retry_index>"`. |
-| `VERIPROC_STATION_ID` | Station identifier. |
-| `VERIPROC_JOBORDER_PATH` | Path to the generated job order (omitted when `format: none`). |
-| `VERIPROC_WINDOW_START` | Window start, `YYYYMMDDTHHmmSS` UTC. |
-| `VERIPROC_WINDOW_END` | Window end, `YYYYMMDDTHHmmSS` UTC. |
-| `VERIPROC_STATION_DIR` | The station's config directory (co-located scripts/schemas). |
-| *(operator-defined)* | Each `execution_env` key/value, **without** a `VERIPROC_` prefix. |
+| Variable                   | Value                                                                       |
+| -------------------------- | --------------------------------------------------------------------------- |
+| `VERIPROC_WORKING_ROOT`  | Absolute path of the run's working root.                                    |
+| `VERIPROC_TASK_ID`       | Task identifier.                                                            |
+| `VERIPROC_RETRY_INDEX`   | Retry index (decimal).                                                      |
+| `VERIPROC_RUN_REF`       | `"<task_id>/r<retry_index>"`.                                             |
+| `VERIPROC_STATION_ID`    | Station identifier.                                                         |
+| `VERIPROC_JOBORDER_PATH` | Path to the generated job order (omitted when `format: none`).            |
+| `VERIPROC_WINDOW_START`  | Window start, `YYYYMMDDTHHmmSS` UTC.                                      |
+| `VERIPROC_WINDOW_END`    | Window end, `YYYYMMDDTHHmmSS` UTC.                                        |
+| `VERIPROC_STATION_DIR`   | The station's config directory (co-located scripts/schemas).                |
+| *(operator-defined)*     | Each `execution_env` key/value, **without** a `VERIPROC_` prefix. |
 
 The `VERIPROC_` prefix is reserved; operator `execution_env` variables must not use it
 (enforced at config validation).
@@ -116,21 +116,41 @@ cd "$VERIPROC_WORKING_ROOT"
 SLURM executors are configured per type under `executor.executors.<type>.slurm` (or at the
 top level in the legacy form). Key fields:
 
-| Field | Meaning |
-|-------|---------|
-| `connection.mode` | `ssh` (run scheduler commands over SSH) or `local` (commands available on the daemon host). |
-| `connection.host` / `user` / `key_file` | SSH target and key when `mode: ssh`. |
-| `account` / `partition` / `qos` | SLURM accounting and scheduling selectors. |
-| `submit_command` / `query_command` / `cancel_command` | Override the scheduler commands (defaults: `sbatch`/`sacct`/`scancel`). |
-| `poll_interval` | How often to poll job status. |
-| `defaults.cpus_per_task` / `defaults.mem_gb` / `defaults.walltime` | Default resource requests. |
+| Field                                                                    | Meaning                                                                                         |
+| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `connection.mode`                                                      | `ssh` (run scheduler commands over SSH) or `local` (commands available on the daemon host). |
+| `connection.host` / `user` / `key_file`                            | SSH target and key when `mode: ssh`.                                                          |
+| `account` / `partition` / `qos`                                    | SLURM accounting and scheduling selectors.                                                      |
+| `submit_command` / `query_command` / `cancel_command`              | Override the scheduler commands (defaults: `sbatch`/`sacct`/`scancel`).                   |
+| `poll_interval`                                                        | How often to poll job status.                                                                   |
+| `defaults.cpus_per_task` / `defaults.mem_gb` / `defaults.walltime` | Default resource requests.                                                                      |
 
 For `slurm-docker`, add a `docker` block:
 
-| Field | Meaning |
-|-------|---------|
+| Field              | Meaning                                                         |
+| ------------------ | --------------------------------------------------------------- |
 | `default_mounts` | Bind mounts applied to every container, e.g. `"/data:/data"`. |
-| `user` | Container user, e.g. `"1000:1000"`. |
+| `user`           | Container user, e.g. `"1000:1000"`.                           |
+
+### Container memory enforcement in `slurm-docker`
+
+The run container is created by the compute node's Docker daemon and therefore
+sits **outside** the SLURM job cgroup — a `--mem` request passed to `sbatch`
+alone does not constrain the workload at runtime. To make the memory request
+real, the executor passes the run's effective `mem_gb` (station
+`execution.resources.mem_gb` merged over the instance `defaults.mem_gb`) to
+`docker run --memory=<mem_gb>G` as a hard container cap:
+
+- `mem_gb` > 0 → the container is capped; a workload exceeding the cap is
+  killed by the container's cgroup OOM handler, `docker run` exits non-zero
+  (typically 137), and the run **fails loudly** instead of invoking the
+  host-wide OOM killer and potentially hanging (a workload-internal deadlock
+  after an OOM kill can otherwise keep a run in `running` state forever).
+- `mem_gb` omitted or `0` → no `--memory` flag is passed and the container
+  runs with no memory limit, preserving the previous behavior.
+
+The cap uses the same merged value that produced the `sbatch --mem` option, so
+the scheduler request and the runtime limit can never diverge.
 
 ```yaml
 executor:
@@ -163,9 +183,9 @@ outputs written by the job must be visible to the daemon for validation and publ
 
 ## 7.6 Choosing an executor
 
-| Situation | Use |
-|-----------|-----|
-| Local development / demos | `local` |
-| Orchestration tests without real algorithms | `stub` |
-| HPC cluster, native binaries on nodes | `slurm-native` |
-| HPC cluster, containerized algorithms | `slurm-docker` |
+| Situation                                   | Use              |
+| ------------------------------------------- | ---------------- |
+| Local development / demos                   | `local`        |
+| Orchestration tests without real algorithms | `stub`         |
+| HPC cluster, native binaries on nodes       | `slurm-native` |
+| HPC cluster, containerized algorithms       | `slurm-docker` |
