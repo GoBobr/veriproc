@@ -91,6 +91,11 @@ type ResourceRequest struct {
 	CPUsPerTask int
 	MemGB       int
 	Walltime    string
+	// EnforceContainerLimits promotes mem_gb/cpus_per_task to hard container
+	// runtime limits in slurm-docker. Nil = key absent (station or instance
+	// default did not declare it); resolved to a plain bool in the frozen
+	// effective execution context.
+	EnforceContainerLimits *bool
 }
 
 // SlurmOverrides captures station-level scheduler option overrides.

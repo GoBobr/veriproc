@@ -54,6 +54,10 @@ type ResourceRequest struct {
 	CPUsPerTask int    `yaml:"cpus_per_task,omitempty" json:"cpus_per_task,omitempty"`
 	MemGB       int    `yaml:"mem_gb,omitempty" json:"mem_gb,omitempty"`
 	Walltime    string `yaml:"walltime,omitempty" json:"walltime,omitempty"`
+	// EnforceContainerLimits optionally promotes the resource declarations
+	// (mem_gb, cpus_per_task) from scheduler sizing hints to hard container
+	// runtime limits in containerized executors. Nil = key absent.
+	EnforceContainerLimits *bool `yaml:"enforce_container_limits,omitempty" json:"enforce_container_limits,omitempty"`
 }
 
 // SlurmSettings describes station-level SLURM submission overrides.
@@ -79,7 +83,7 @@ type ContainerConfig struct {
 // IsZero reports whether the station declares no execution configuration.
 func (e Execution) IsZero() bool {
 	return e.Mode == "" && e.Executable == "" && len(e.Args) == 0 &&
-		e.Resources.CPUsPerTask == 0 && e.Resources.MemGB == 0 && e.Resources.Walltime == "" &&
+		e.Resources.CPUsPerTask == 0 && e.Resources.MemGB == 0 && e.Resources.Walltime == "" && e.Resources.EnforceContainerLimits == nil &&
 		e.Slurm.Partition == "" && e.Slurm.Account == "" && e.Slurm.QOS == "" && len(e.Slurm.ExtraArgs) == 0 &&
 		e.Container.Image == "" && len(e.Container.Mounts) == 0 && e.Container.User == "" && e.Container.Entrypoint == ""
 }

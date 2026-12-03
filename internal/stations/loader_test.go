@@ -346,6 +346,50 @@ execution:
 	}
 }
 
+func TestLoader_EnforceContainerLimits(t *testing.T) {
+	cases := []struct {
+		name    string
+		yaml    string
+		wantNil bool
+		wantVal bool
+	}{
+		{"true", "    enforce_container_limits: true\n", false, true},
+		{"false", "    enforce_container_limits: false\n", false, false},
+		{"absent", "", true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeStation(t, root, "s", "station_id: ECL-"+strings.ToUpper(tc.name)+"\nstation_name: ECL\nexecution:\n  executable: /opt/proc/run.sh\n  resources:\n    mem_gb: 8\n"+tc.yaml)
+			specs, err := stations.LoadDir(context.Background(), root, stations.NewRegistry(), nil, nil)
+			if err != nil {
+				t.Fatalf("LoadDir: %v", err)
+			}
+			flag := specs[0].Execution.Resources.EnforceContainerLimits
+			if tc.wantNil {
+				if flag != nil {
+					t.Fatalf("EnforceContainerLimits = %v, want nil", *flag)
+				}
+				return
+			}
+			if flag == nil {
+				t.Fatal("EnforceContainerLimits = nil, want a value")
+			}
+			if *flag != tc.wantVal {
+				t.Fatalf("EnforceContainerLimits = %v, want %v", *flag, tc.wantVal)
+			}
+		})
+	}
+	t.Run("non-boolean value rejected", func(t *testing.T) {
+		root := t.TempDir()
+		writeStation(t, root, "s", "station_id: ECL-BAD\nstation_name: ECL Bad\nexecution:\n  executable: /opt/proc/run.sh\n  resources:\n    enforce_container_limits: sometimes\n")
+		_, err := stations.LoadDir(context.Background(), root, stations.NewRegistry(), nil, nil)
+		if err == nil {
+			t.Fatal("expected error for non-boolean enforce_container_limits")
+		}
+	})
+}
+
 func TestLoader_ContainerEntrypoint(t *testing.T) {
 	t.Run("accepted", func(t *testing.T) {
 		root := t.TempDir()

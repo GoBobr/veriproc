@@ -185,7 +185,7 @@ func TestSlurmExecutorDockerWrapperMemoryCap(t *testing.T) {
 		WindowStart: time.Unix(0, 0).UTC(),
 		WindowEnd:   time.Unix(1, 0).UTC(),
 		Container:   ContainerConfig{Image: "registry.example.test/proc:latest"},
-		Resources:   ResourceRequest{MemGB: 80},
+		Resources:   ResourceRequest{MemGB: 80, EnforceContainerLimits: ptrBool(true)},
 	})
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
@@ -205,6 +205,10 @@ func TestSlurmExecutorDockerWrapperMemoryCap(t *testing.T) {
 	if memIdx == -1 || imgIdx == -1 || memIdx > imgIdx {
 		t.Fatalf("expected --memory=80G before image ref in wrapper:\n%s", content)
 	}
+	// CPUs undeclared: no CPU cap even with enforcement enabled.
+	if strings.Contains(content, "--cpus=") {
+		t.Fatalf("docker wrapper must not set --cpus when cpus_per_task is unset:\n%s", content)
+	}
 
 	// Source of truth: sbatch must request the identical value.
 	sbatchHas := contains(runner.calls[0].args, "--mem=80G")
@@ -218,8 +222,8 @@ func TestSlurmExecutorDockerWrapperNoMemoryCapWhenMemGBZero(t *testing.T) {
 		name    string
 		machine ResourceRequest
 	}{
-		{"zero mem_gb", ResourceRequest{MemGB: 0}},
-		{"unset mem_gb", ResourceRequest{}},
+		{"zero mem_gb", ResourceRequest{MemGB: 0, EnforceContainerLimits: ptrBool(true)}},
+		{"unset mem_gb", ResourceRequest{EnforceContainerLimits: ptrBool(true)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := &fakeRunner{fn: func(string, ...string) (string, string, error) { return "67893\n", "", nil }}
@@ -283,7 +287,7 @@ func TestSlurmExecutorDockerWrapperPropagatesContainerOOMExit(t *testing.T) {
 		WindowStart: time.Unix(0, 0).UTC(),
 		WindowEnd:   time.Unix(1, 0).UTC(),
 		Container:   ContainerConfig{Image: "registry.example.test/proc:latest"},
-		Resources:   ResourceRequest{MemGB: 8},
+		Resources:   ResourceRequest{MemGB: 8, EnforceContainerLimits: ptrBool(true)},
 	})
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
@@ -384,4 +388,137 @@ func contains(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func ptrBool(b bool) *bool { return &b }
+
+type enforceFlagCase struct {
+	name        string
+	instance    *bool
+	station     *bool
+	wantMemCap  bool
+	wantCpusCap bool
+}
+
+// submitDocker renders the wrapper for a docker run with the given effective
+// station resources (merging over the instance defaults) and returns the
+// wrapper content plus the recorded sbatch args.
+func submitDocker(t *testing.T, instance ResourceRequest, machine ResourceRequest) (string, []commandCall) {
+	t.Helper()
+	runner := &fakeRunner{fn: func(string, ...string) (string, string, error) { return "67901\n", "", nil }}
+	dir := t.TempDir()
+	e := NewSlurmExecutorWithRunner(SlurmConfig{
+		Type:          SlurmDocker,
+		SubmitCommand: "sbatch",
+		QueryCommand:  "sacct",
+		Defaults:      instance,
+	}, runner, nil)
+	_, err := e.Submit(context.Background(), JobDescription{
+		RunID:       "run-enf",
+		TaskID:      "task-enf",
+		RunRef:      "task-enf/r0",
+		StationID:   "station-enf",
+		WorkingRoot: dir,
+		Executable:  "/work/run.sh",
+		WindowStart: time.Unix(0, 0).UTC(),
+		WindowEnd:   time.Unix(1, 0).UTC(),
+		Container:   ContainerConfig{Image: "registry.example.test/proc:latest"},
+		Resources:   machine,
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	wrapper, err := os.ReadFile(filepath.Join(dir, ".veriproc", "slurm-wrapper.sh"))
+	if err != nil {
+		t.Fatalf("read wrapper: %v", err)
+	}
+	return string(wrapper), runner.calls
+}
+
+// TestSlurmExecutorDockerWrapperSizingOnlyWithoutEnforceFlag guards the
+// historical contract: without enforce_container_limits, resources feed
+// sbatch sizing only and the container runs uncapped.
+func TestSlurmExecutorDockerWrapperSizingOnlyWithoutEnforceFlag(t *testing.T) {
+	for _, flag := range []*bool{nil, ptrBool(false)} {
+		wrapper, calls := submitDocker(t,
+			ResourceRequest{},
+			ResourceRequest{MemGB: 80, CPUsPerTask: 24, EnforceContainerLimits: flag},
+		)
+		if strings.Contains(wrapper, "--memory=") {
+			t.Fatalf("docker wrapper must not set --memory without enforce flag:\n%s", wrapper)
+		}
+		if strings.Contains(wrapper, "--cpus=") {
+			t.Fatalf("docker wrapper must not set --cpus without enforce flag:\n%s", wrapper)
+		}
+		// Sizing hints still reach sbatch.
+		if !contains(calls[0].args, "--mem=80G") || !contains(calls[0].args, "--cpus-per-task=24") {
+			t.Fatalf("sbatch sizing options missing: %v", calls[0].args)
+		}
+	}
+}
+
+// TestSlurmExecutorDockerWrapperCpuLimitApplied verifies --cpus= is emitted
+// (before the image ref) when enforcement is enabled and cpus_per_task is set.
+func TestSlurmExecutorDockerWrapperCpuLimitApplied(t *testing.T) {
+	wrapper, calls := submitDocker(t,
+		ResourceRequest{},
+		ResourceRequest{MemGB: 80, CPUsPerTask: 24, EnforceContainerLimits: ptrBool(true)},
+	)
+	if !strings.Contains(wrapper, "--cpus=24") {
+		t.Fatalf("docker wrapper missing --cpus=24:\n%s", wrapper)
+	}
+	cpusIdx := strings.Index(wrapper, "--cpus=24")
+	imgIdx := strings.Index(wrapper, "'registry.example.test/proc:latest'")
+	if cpusIdx == -1 || imgIdx == -1 || cpusIdx > imgIdx {
+		t.Fatalf("expected --cpus=24 before image ref in wrapper:\n%s", wrapper)
+	}
+	// Source of truth: sbatch must request the identical value.
+	if !contains(calls[0].args, "--cpus-per-task=24") {
+		t.Fatalf("sbatch args missing --cpus-per-task=24: %v", calls[0].args)
+	}
+	if !contains(calls[0].args, "--mem=80G") {
+		t.Fatalf("sbatch args missing --mem=80G: %v", calls[0].args)
+	}
+}
+
+// TestSlurmExecutorDockerWrapperCpuLimitSkippedWhenCpusZero verifies that a
+// zero/absent cpus_per_task yields --memory but not --cpus under enforcement.
+func TestSlurmExecutorDockerWrapperCpuLimitSkippedWhenCpusZero(t *testing.T) {
+	wrapper, _ := submitDocker(t,
+		ResourceRequest{},
+		ResourceRequest{MemGB: 8, EnforceContainerLimits: ptrBool(true)},
+	)
+	if !strings.Contains(wrapper, "--memory=8G") {
+		t.Fatalf("docker wrapper missing --memory=8G:\n%s", wrapper)
+	}
+	if strings.Contains(wrapper, "--cpus=") {
+		t.Fatalf("docker wrapper must not set --cpus when cpus_per_task is unset:\n%s", wrapper)
+	}
+}
+
+// TestSlurmExecutorDockerWrapperEnforceFlagMerge verifies tri-state merge:
+// station declaration wins over the instance default; absent at both levels
+// defaults to false.
+func TestSlurmExecutorDockerWrapperEnforceFlagMerge(t *testing.T) {
+	cases := []enforceFlagCase{
+		{"instance true, station unset", ptrBool(true), nil, true, true},
+		{"instance true, station false", ptrBool(true), ptrBool(false), false, false},
+		{"instance unset, station true", nil, ptrBool(true), true, true},
+		{"instance unset, station unset", nil, nil, false, false},
+		{"instance false, station true", ptrBool(false), ptrBool(true), true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wrapper, _ := submitDocker(t,
+				ResourceRequest{MemGB: 40, CPUsPerTask: 16, EnforceContainerLimits: tc.instance},
+				ResourceRequest{MemGB: 80, CPUsPerTask: 24, EnforceContainerLimits: tc.station},
+			)
+			if got := strings.Contains(wrapper, "--memory=80G"); got != tc.wantMemCap {
+				t.Fatalf("memory cap = %v, want %v:\n%s", got, tc.wantMemCap, wrapper)
+			}
+			if got := strings.Contains(wrapper, "--cpus=24"); got != tc.wantCpusCap {
+				t.Fatalf("cpu cap = %v, want %v:\n%s", got, tc.wantCpusCap, wrapper)
+			}
+		})
+	}
 }

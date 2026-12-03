@@ -127,6 +127,9 @@ type SlurmResources struct {
 	CPUsPerTask int    `yaml:"cpus_per_task"`
 	MemGB       int    `yaml:"mem_gb"`
 	Walltime    string `yaml:"walltime"`
+	// EnforceContainerLimits optionally promotes resource declarations to
+	// hard container runtime limits in slurm-docker. Nil = key absent.
+	EnforceContainerLimits *bool `yaml:"enforce_container_limits"`
 }
 
 // DockerExecutorConfig holds instance defaults for SLURM Docker mode.
@@ -188,8 +191,8 @@ type AuthConfig struct {
 
 // PathsConfig configures filesystem roots referenced by later milestones.
 type PathsConfig struct {
-	WorkingRootBase   string              `yaml:"working_root_base"`
-	StationConfigRoot string              `yaml:"station_config_root"`
+	WorkingRootBase    string              `yaml:"working_root_base"`
+	StationConfigRoot  string              `yaml:"station_config_root"`
 	StationConfigRoots []StationConfigRoot `yaml:"station_config_roots"`
 	// StationOrder lists station IDs in the desired display order. When set it
 	// overrides any station_sort mode; station IDs not listed here are

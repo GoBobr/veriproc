@@ -132,25 +132,43 @@ For `slurm-docker`, add a `docker` block:
 | `default_mounts` | Bind mounts applied to every container, e.g. `"/data:/data"`. |
 | `user`           | Container user, e.g. `"1000:1000"`.                           |
 
-### Container memory enforcement in `slurm-docker`
+### Container resource enforcement in `slurm-docker`
 
 The run container is created by the compute node's Docker daemon and therefore
-sits **outside** the SLURM job cgroup — a `--mem` request passed to `sbatch`
-alone does not constrain the workload at runtime. To make the memory request
-real, the executor passes the run's effective `mem_gb` (station
-`execution.resources.mem_gb` merged over the instance `defaults.mem_gb`) to
-`docker run --memory=<mem_gb>G` as a hard container cap:
+sits **outside** the SLURM job cgroup — `--mem` / `--cpus-per-task` requests
+passed to `sbatch` alone do not constrain the workload at runtime. Containers
+can therefore burst far above the requested share (or, in the memory case,
+trigger the host-wide OOM killer and hang a run).
 
-- `mem_gb` > 0 → the container is capped; a workload exceeding the cap is
-  killed by the container's cgroup OOM handler, `docker run` exits non-zero
+By default, resource declarations are **sizing hints**: they tell SLURM how
+much of a shared node a job intends to consume, and the container runs
+uncapped so jobs can use node headroom. This historical behavior is
+preserved.
+
+Stations that need hard runtime limits set
+`execution.resources.enforce_container_limits: true`. When enabled, the
+executor passes the run's effective resources (station
+`execution.resources.*` merged over the instance `defaults.*`) as container
+caps:
+
+- `mem_gb` > 0 → `docker run --memory=<mem_gb>G`: a workload exceeding the cap
+  is killed by the container's cgroup OOM handler, `docker run` exits non-zero
   (typically 137), and the run **fails loudly** instead of invoking the
   host-wide OOM killer and potentially hanging (a workload-internal deadlock
   after an OOM kill can otherwise keep a run in `running` state forever).
-- `mem_gb` omitted or `0` → no `--memory` flag is passed and the container
-  runs with no memory limit, preserving the previous behavior.
+- `cpus_per_task` > 0 → `docker run --cpus=<cpus_per_task>`: a CFS CPU quota.
+  Threads may still spawn (e.g. OpenMP pools sized to the host CPU count),
+  but aggregate CPU time is throttled to the requested CPU count — e.g. 12
+  single-threaded pool workers on a 24-CPU node cannot consume more than 12
+  CPUs of compute, without needing image cooperation (`OMP_NUM_THREADS`).
+- A resource omitted or `0` (with the flag enabled) → no limit is set for
+  that resource.
+- `enforce_container_limits` absent or `false` (default) → no `--memory` and
+  no `--cpus` flags; resources feed the `sbatch` sizing options only.
 
-The cap uses the same merged value that produced the `sbatch --mem` option, so
-the scheduler request and the runtime limit can never diverge.
+The caps use the same merged values that produced the `sbatch --mem` and
+`sbatch --cpus-per-task` options, so the scheduler request and the runtime
+limits can never diverge.
 
 ```yaml
 executor:
@@ -164,6 +182,16 @@ executor:
         qos: default
         poll_interval: 15s
         defaults: { cpus_per_task: 4, mem_gb: 16, walltime: "01:00:00" }
+```
+
+A station enables enforcement like this:
+
+```yaml
+execution:
+  resources:
+    cpus_per_task: 24
+    mem_gb: 80
+    enforce_container_limits: true
 ```
 
 ### Shared filesystem requirement
