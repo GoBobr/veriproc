@@ -179,8 +179,12 @@ func (e *SlurmExecutor) Cancel(ctx context.Context, schedulerID string) error {
 type effectiveSlurm struct {
 	Mode      string
 	Resources ResourceRequest
-	Slurm     SlurmOverrides
-	Container ContainerConfig
+	// EnforceContainerLimits is the resolved flag freezing whether the
+	// resource declarations additionally act as hard container runtime
+	// limits in slurm-docker (false preserves sizing-only behavior).
+	EnforceContainerLimits bool
+	Slurm                  SlurmOverrides
+	Container              ContainerConfig
 }
 
 func (e *SlurmExecutor) effective(desc JobDescription) (effectiveSlurm, error) {
@@ -206,6 +210,12 @@ func (e *SlurmExecutor) effective(desc JobDescription) (effectiveSlurm, error) {
 	if desc.Resources.Walltime != "" {
 		resources.Walltime = desc.Resources.Walltime
 	}
+	// Station-level declaration wins over the instance default; absent at
+	// both levels defaults to false (sizing-only behavior).
+	if desc.Resources.EnforceContainerLimits != nil {
+		resources.EnforceContainerLimits = desc.Resources.EnforceContainerLimits
+	}
+	enforceLimits := resources.EnforceContainerLimits != nil && *resources.EnforceContainerLimits
 	slurm := SlurmOverrides{Partition: e.cfg.Partition, Account: e.cfg.Account, QOS: e.cfg.QOS}
 	if desc.Slurm.Partition != "" {
 		slurm.Partition = desc.Slurm.Partition
@@ -229,7 +239,7 @@ func (e *SlurmExecutor) effective(desc JobDescription) (effectiveSlurm, error) {
 	if mode == SlurmDocker && container.Image == "" {
 		return effectiveSlurm{}, errors.New("slurm-docker executor requires execution.container.image")
 	}
-	return effectiveSlurm{Mode: mode, Resources: resources, Slurm: slurm, Container: container}, nil
+	return effectiveSlurm{Mode: mode, Resources: resources, EnforceContainerLimits: enforceLimits, Slurm: slurm, Container: container}, nil
 }
 
 func (e *SlurmExecutor) sbatchArgs(desc JobDescription, effective effectiveSlurm, wrapperPath string) []string {
@@ -339,12 +349,21 @@ func renderWrapper(desc JobDescription, effective effectiveSlurm) string {
 		b.WriteString("DOCKER_CONTAINER_NAME=" + shellQuote(containerName) + "\n")
 		b.WriteString("docker run --rm \\\n")
 		b.WriteString("  --name \"$DOCKER_CONTAINER_NAME\" \\\n")
-		if effective.Resources.MemGB > 0 {
-			// Enforce the effective memory request (the same value passed to
-			// sbatch --mem) as a hard container cap. The container is created
-			// by the host dockerd outside the SLURM job cgroup, so the sbatch
-			// request alone never constrains the workload at runtime.
-			b.WriteString("  --memory=" + strconv.Itoa(effective.Resources.MemGB) + "G \\\n")
+		if effective.EnforceContainerLimits {
+			// Enforce the effective resource request (the same values passed
+			// to sbatch --mem / --cpus-per-task) as hard container caps. The
+			// container is created by the host dockerd outside the SLURM job
+			// cgroup, so the sbatch request alone never constrains the workload
+			// at runtime. Opt-in per station: without the flag, resources
+			// remain scheduler sizing hints and the container runs uncapped.
+			if effective.Resources.MemGB > 0 {
+				b.WriteString("  --memory=" + strconv.Itoa(effective.Resources.MemGB) + "G \\\n")
+			}
+			if effective.Resources.CPUsPerTask > 0 {
+				// CFS quota: threads may still spawn, but aggregate CPU time
+				// is throttled to the requested CPU count.
+				b.WriteString("  --cpus=" + strconv.Itoa(effective.Resources.CPUsPerTask) + " \\\n")
+			}
 		}
 		for _, mount := range effective.Container.Mounts {
 			b.WriteString("  -v " + shellQuote(mount) + " \\\n")

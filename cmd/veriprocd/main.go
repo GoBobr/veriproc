@@ -214,17 +214,17 @@ func run(args []string) error {
 	}
 
 	router := httpapi.NewRouter(httpapi.Deps{
-		Config:   cfg,
-		Health:   agg,
-		Logger:   logger,
-		Tasks:    taskSvc,
-		Runs:     runsSvc,
-		Stations: stationSvc,
-		Groups:   groupSvc,
-		Cleaner:  cleaner.New(st, logger),
-		Authn:    authn,
+		Config:                cfg,
+		Health:                agg,
+		Logger:                logger,
+		Tasks:                 taskSvc,
+		Runs:                  runsSvc,
+		Stations:              stationSvc,
+		Groups:                groupSvc,
+		Cleaner:               cleaner.New(st, logger),
+		Authn:                 authn,
 		AllowAnonymousReaders: cfg.Auth.AllowUnauthenticatedReaders,
-		Quota:    quota,
+		Quota:                 quota,
 	})
 
 	srv := &http.Server{
@@ -370,9 +370,10 @@ func slurmSpecConfig(typeName string, spec config.ExecutorSpec) executor.SlurmCo
 		QueryCommand:  spec.Slurm.QueryCommand,
 		CancelCommand: spec.Slurm.CancelCommand,
 		Defaults: executor.ResourceRequest{
-			CPUsPerTask: spec.Slurm.Defaults.CPUsPerTask,
-			MemGB:       spec.Slurm.Defaults.MemGB,
-			Walltime:    spec.Slurm.Defaults.Walltime,
+			CPUsPerTask:            spec.Slurm.Defaults.CPUsPerTask,
+			MemGB:                  spec.Slurm.Defaults.MemGB,
+			Walltime:               spec.Slurm.Defaults.Walltime,
+			EnforceContainerLimits: spec.Slurm.Defaults.EnforceContainerLimits,
 		},
 		Docker: executor.DockerDefaults{
 			DefaultMounts: append([]string(nil), spec.Docker.DefaultMounts...),
@@ -397,9 +398,10 @@ func slurmExecutorConfig(cfg config.ExecutorConfig) executor.SlurmConfig {
 		QueryCommand:  cfg.Slurm.QueryCommand,
 		CancelCommand: cfg.Slurm.CancelCommand,
 		Defaults: executor.ResourceRequest{
-			CPUsPerTask: cfg.Slurm.Defaults.CPUsPerTask,
-			MemGB:       cfg.Slurm.Defaults.MemGB,
-			Walltime:    cfg.Slurm.Defaults.Walltime,
+			CPUsPerTask:            cfg.Slurm.Defaults.CPUsPerTask,
+			MemGB:                  cfg.Slurm.Defaults.MemGB,
+			Walltime:               cfg.Slurm.Defaults.Walltime,
+			EnforceContainerLimits: cfg.Slurm.Defaults.EnforceContainerLimits,
 		},
 		Docker: executor.DockerDefaults{
 			DefaultMounts: append([]string(nil), cfg.Docker.DefaultMounts...),

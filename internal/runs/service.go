@@ -370,9 +370,10 @@ func (s *Service) Dispatch(ctx context.Context, runID string) (*store.RunRecord,
 		WindowEnd:    task.WindowEnd,
 		Mode:         execCfg.Mode,
 		Resources: executor.ResourceRequest{
-			CPUsPerTask: execCfg.Resources.CPUsPerTask,
-			MemGB:       execCfg.Resources.MemGB,
-			Walltime:    execCfg.Resources.Walltime,
+			CPUsPerTask:            execCfg.Resources.CPUsPerTask,
+			MemGB:                  execCfg.Resources.MemGB,
+			Walltime:               execCfg.Resources.Walltime,
+			EnforceContainerLimits: execCfg.Resources.EnforceContainerLimits,
 		},
 		Slurm: executor.SlurmOverrides{
 			Partition: execCfg.Slurm.Partition,
