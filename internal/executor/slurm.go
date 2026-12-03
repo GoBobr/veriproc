@@ -339,6 +339,13 @@ func renderWrapper(desc JobDescription, effective effectiveSlurm) string {
 		b.WriteString("DOCKER_CONTAINER_NAME=" + shellQuote(containerName) + "\n")
 		b.WriteString("docker run --rm \\\n")
 		b.WriteString("  --name \"$DOCKER_CONTAINER_NAME\" \\\n")
+		if effective.Resources.MemGB > 0 {
+			// Enforce the effective memory request (the same value passed to
+			// sbatch --mem) as a hard container cap. The container is created
+			// by the host dockerd outside the SLURM job cgroup, so the sbatch
+			// request alone never constrains the workload at runtime.
+			b.WriteString("  --memory=" + strconv.Itoa(effective.Resources.MemGB) + "G \\\n")
+		}
 		for _, mount := range effective.Container.Mounts {
 			b.WriteString("  -v " + shellQuote(mount) + " \\\n")
 		}
