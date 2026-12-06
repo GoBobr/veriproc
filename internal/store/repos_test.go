@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -335,7 +336,7 @@ func TestRuns_ListCursorWithSortByTaskID(t *testing.T) {
 		createdAt time.Time
 	}{
 		{"r-1", "task-A", 0, time.Date(2026, 5, 28, 10, 0, 0, 0, time.UTC)},
-		{"r-2", "task-B", 0, time.Date(2026, 5, 28, 9, 0, 0, 0, time.UTC)},  // earlier created_at but later task_id
+		{"r-2", "task-B", 0, time.Date(2026, 5, 28, 9, 0, 0, 0, time.UTC)}, // earlier created_at but later task_id
 		{"r-3", "task-A", 1, time.Date(2026, 5, 28, 11, 0, 0, 0, time.UTC)},
 		{"r-4", "task-C", 0, time.Date(2026, 5, 28, 8, 0, 0, 0, time.UTC)},
 		{"r-5", "task-B", 1, time.Date(2026, 5, 28, 12, 0, 0, 0, time.UTC)},
@@ -536,5 +537,105 @@ func TestStore_InTx_RollbackOnError(t *testing.T) {
 	}
 	if _, err := s.Tasks().Get(ctx, "t-tx"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("task should not exist after rollback, got %v", err)
+	}
+}
+
+func TestTaskRepo_ListExcludesPausedDestinations(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	at := time.Date(2025, 7, 3, 12, 0, 0, 0, time.UTC)
+
+	tasks := []*TaskRecord{
+		mkTask("t-paused"),
+		mkTask("t-unpaused"),
+		mkTask("t-no-control"),
+	}
+	tasks[0].DestinationStationID = "PAUSED"
+	tasks[1].DestinationStationID = "UNPAUSED"
+	tasks[2].DestinationStationID = "NO-CONTROL"
+	for _, task := range tasks {
+		if err := s.Tasks().Insert(ctx, task); err != nil {
+			t.Fatalf("insert %s: %v", task.TaskID, err)
+		}
+	}
+	if err := s.StationControls().SetPaused(ctx, "PAUSED", true, at); err != nil {
+		t.Fatalf("pause station: %v", err)
+	}
+	if err := s.StationControls().SetPaused(ctx, "UNPAUSED", false, at); err != nil {
+		t.Fatalf("set unpaused station: %v", err)
+	}
+
+	filter := ListFilter{
+		State:                     "accepted",
+		UnpreparedOnly:            true,
+		ExcludePausedDestinations: true,
+		Limit:                     100,
+	}
+	page, err := s.Tasks().List(ctx, filter)
+	if err != nil {
+		t.Fatalf("list with paused exclusion: %v", err)
+	}
+	got := make(map[string]bool, len(page.Items))
+	for _, task := range page.Items {
+		got[task.TaskID] = true
+	}
+	if len(page.Items) != 2 || !got["t-unpaused"] || !got["t-no-control"] {
+		t.Fatalf("filtered tasks = %v, want t-unpaused and t-no-control", got)
+	}
+	if got["t-paused"] {
+		t.Fatalf("paused-destination task was returned: %v", got)
+	}
+
+	// The zero value remains backward-compatible: existing callers see all
+	// tasks regardless of destination pause state.
+	filter.ExcludePausedDestinations = false
+	all, err := s.Tasks().List(ctx, filter)
+	if err != nil {
+		t.Fatalf("list without paused exclusion: %v", err)
+	}
+	if len(all.Items) != 3 {
+		t.Fatalf("unfiltered task count = %d, want 3", len(all.Items))
+	}
+}
+
+func TestTaskRepo_PausedTasksDoNotStarveAdmissionBatch(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	base := time.Date(2025, 7, 3, 12, 0, 0, 0, time.UTC)
+	pausedStations := []string{"PAUSED-A", "PAUSED-B", "PAUSED-C"}
+	for _, stationID := range pausedStations {
+		if err := s.StationControls().SetPaused(ctx, stationID, true, base); err != nil {
+			t.Fatalf("pause %s: %v", stationID, err)
+		}
+	}
+
+	// More than one full admission page of newer held tasks. With a
+	// post-limit paused filter these would hide the older eligible task.
+	for i := 0; i < 105; i++ {
+		task := mkTask(fmt.Sprintf("t-paused-%03d", i))
+		task.DestinationStationID = pausedStations[i%len(pausedStations)]
+		task.CreatedAt = base.Add(time.Duration(i+1) * time.Minute)
+		if err := s.Tasks().Insert(ctx, task); err != nil {
+			t.Fatalf("insert paused task %d: %v", i, err)
+		}
+	}
+	eligible := mkTask("t-eligible")
+	eligible.DestinationStationID = "ELIGIBLE"
+	eligible.CreatedAt = base.Add(-time.Hour)
+	if err := s.Tasks().Insert(ctx, eligible); err != nil {
+		t.Fatalf("insert eligible task: %v", err)
+	}
+
+	page, err := s.Tasks().List(ctx, ListFilter{
+		State:                     "accepted",
+		UnpreparedOnly:            true,
+		ExcludePausedDestinations: true,
+		Limit:                     100,
+	})
+	if err != nil {
+		t.Fatalf("admission query: %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].TaskID != "t-eligible" {
+		t.Fatalf("admission candidates = %d, want only t-eligible", len(page.Items))
 	}
 }

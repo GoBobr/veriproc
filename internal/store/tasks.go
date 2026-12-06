@@ -241,6 +241,12 @@ type ListFilter struct {
 	// avoid re-fetching tasks that already have runs on every tick.
 	UnpreparedOnly bool
 
+	// ExcludePausedDestinations omits tasks whose destination station is
+	// currently paused. A missing station_controls row means unpaused. The
+	// predicate is applied before the limit so held work cannot starve
+	// admission of eligible tasks on other stations.
+	ExcludePausedDestinations bool
+
 	// Limit must be 1..200; the caller is expected to clamp.
 	Limit int
 }
@@ -282,6 +288,12 @@ func (r *TaskRepo) List(ctx context.Context, f ListFilter) (*ListPage, error) {
 	}
 	if f.UnpreparedOnly {
 		conds = append(conds, "latest_retry_index IS NULL")
+	}
+	if f.ExcludePausedDestinations {
+		conds = append(conds, `NOT EXISTS (
+			SELECT 1 FROM station_controls sc
+			WHERE sc.station_id = tasks.destination_station_id AND sc.paused = 1
+		)`)
 	}
 	if f.Force != nil {
 		conds = append(conds, "force = ?")

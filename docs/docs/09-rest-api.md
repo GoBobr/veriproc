@@ -53,8 +53,14 @@ operator console are both clients of this API. This page is the endpoint referen
 | GET | `/api/v1/stations/{station_id}/config` | Resolved station configuration view (see below). |
 | DELETE | `/api/v1/stations/{station_id}` | Retire a station whose config folder is gone; `?purge=true` deletes its tasks/runs/working roots first. |
 | GET | `/api/v1/stations/missing` | Store-known, non-retired stations without a config folder (prune candidates). |
-| POST | `/api/v1/stations/{station_id}/pause` | Pause admission. |
-| POST | `/api/v1/stations/{station_id}/unpause` | Resume admission. |
+| POST | `/api/v1/stations/{station_id}/pause` | Pause admission and dispatch. |
+| POST | `/api/v1/stations/{station_id}/unpause` | Resume admission and dispatch. |
+
+Pause holds accepted tasks that have no run: they stay queued without being
+prepared or input-resolved and cannot fail preparation while held. Already
+prepared `ready` runs stay undispatched, while dispatched and running jobs
+continue to completion. Unpause releases both held tasks and ready runs without
+resubmission.
 
 ### Split groups
 | Method | Path | Purpose |
