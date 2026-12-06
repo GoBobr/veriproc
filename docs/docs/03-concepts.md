@@ -74,11 +74,20 @@ into the same machine (see [Operations](11-operations.md)).
 `veriprocd` runs a dispatcher with a base tick interval of ≈250 ms that performs four
 phases each tick:
 
-1. **Admit** — turn `accepted` tasks that have no run yet into runs in `preparing`.
+1. **Admit** — turn eligible `accepted` tasks that have no run yet into runs in
+   `preparing`. Accepted tasks whose destination station is paused are excluded
+   in the store query and remain accepted, without input resolution or a working
+   root, until the station is unpaused.
 2. **Dispatch** — submit `ready` runs to their executor (station pause state is
-   resolved with one batched query per tick, not per run).
+   resolved with one batched query per tick, not per run). Pause therefore acts as
+   both an admission barrier for unprepared work and a dispatch barrier for
+   prepared runs.
 3. **Poll** — query executor status for active jobs.
 4. **Finalize** — complete runs whose jobs have reached a terminal state.
+
+Held tasks remain visible as queued station work and resume automatically on
+unpause. Pausing does not roll back preparation already in flight and does not
+cancel or suspend dispatched or running jobs.
 
 Each phase is idempotent and guarded so concurrent ticks and restarts are safe.
 

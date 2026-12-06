@@ -103,14 +103,21 @@ func (d *Dispatcher) Tick(ctx context.Context) (bool, error) {
 }
 
 // admitNewTasks prepares a run for each task in state "accepted" that has no
-// latest_run_id yet. This bridges the tasks service (which only persists the
-// task row) and the run lifecycle.
+// latest_run_id yet and whose destination station is not paused. This bridges
+// the tasks service (which only persists the task row) and the run lifecycle.
+// Paused-destination tasks remain accepted and are reconsidered after unpause.
 //
 // The candidate query filters in SQL on latest_retry_index IS NULL so tasks
 // that already have a run are not fetched (with their routing_content JSON
-// blobs) and re-scanned on every tick.
+// blobs) and re-scanned on every tick. Paused destinations are also excluded
+// in SQL before the page limit so they cannot starve eligible stations.
 func (d *Dispatcher) admitNewTasks(ctx context.Context) (bool, error) {
-	page, err := d.svc.store.Tasks().List(ctx, store.ListFilter{State: "accepted", UnpreparedOnly: true, Limit: 100})
+	page, err := d.svc.store.Tasks().List(ctx, store.ListFilter{
+		State:                     "accepted",
+		UnpreparedOnly:            true,
+		ExcludePausedDestinations: true,
+		Limit:                     100,
+	})
 	if err != nil {
 		return false, err
 	}

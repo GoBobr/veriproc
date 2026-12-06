@@ -25,11 +25,13 @@ import (
 func fixedClock(t time.Time) func() time.Time { return func() time.Time { return t } }
 
 type fixture struct {
-	st       *store.Store
-	tasks    *tasks.Service
-	exec     *executor.StubExecutor
-	runs     *runs.Service
-	dispatch *runs.Dispatcher
+	st              *store.Store
+	tasks           *tasks.Service
+	exec            *executor.StubExecutor
+	runs            *runs.Service
+	dispatch        *runs.Dispatcher
+	workingRootBase string
+	archiveDir      string
 }
 
 // TestRuns_LocalExecutionJobOrderArchiveDownstream_2_8_2_12_2_13 exercises a
@@ -359,6 +361,13 @@ func TestRuns_LocalExecutionMissingOutputFails_5_6_7_5_4(t *testing.T) {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureWithSpecs(t,
+		stations.Spec{StationID: "SCENE-L2", StationName: "SCE_2", ContentHash: "sha256:scene-l2", SchemaVersion: "veriproc.station/v1", Inputs: []stations.InputDefinition{{FileType: "PRIMARY_INPUT", Category: "product"}}},
+	)
+}
+
+func newFixtureWithSpecs(t *testing.T, specs ...stations.Spec) *fixture {
+	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "runs.db")
 	st, err := store.Open("sqlite://" + dbPath)
 	if err != nil {
@@ -376,9 +385,7 @@ func newFixture(t *testing.T) *fixture {
 	if err := os.WriteFile(filepath.Join(archive, "20250703_PRIMARY_INPUT_v1.dat"), []byte("primary input\n"), 0o644); err != nil {
 		t.Fatalf("write input: %v", err)
 	}
-	if err := reg.Seed(context.Background(), st,
-		stations.Spec{StationID: "SCENE-L2", StationName: "SCE_2", ContentHash: "sha256:scene-l2", SchemaVersion: "veriproc.station/v1", Inputs: []stations.InputDefinition{{FileType: "PRIMARY_INPUT", Category: "product"}}},
-	); err != nil {
+	if err := reg.Seed(context.Background(), st, specs...); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	now := time.Date(2025, 7, 3, 11, 50, 0, 0, time.UTC)
@@ -394,18 +401,19 @@ func newFixture(t *testing.T) *fixture {
 	}
 	tsvc := tasks.NewService(st, reg, fixedClock(now), taskIDs)
 	exec := executor.NewStubExecutor(fixedClock(now))
+	workingRootBase := t.TempDir()
 	rsvc := runs.NewService(runs.Config{
 		Store:             st,
 		Executors:         executor.NewSingleExecutorRegistry(exec),
 		Resolver:          reg,
-		WorkingRootBase:   t.TempDir(),
+		WorkingRootBase:   workingRootBase,
 		RollingArchives:   map[string]string{"hot": archive},
 		ProductCategories: map[string][]string{"product": {"rolling:hot"}},
 		Clock:             fixedClock(now),
 		IDFactory:         runIDs,
 	})
 	disp := runs.NewDispatcher(rsvc, time.Millisecond, testLogger())
-	return &fixture{st: st, tasks: tsvc, exec: exec, runs: rsvc, dispatch: disp}
+	return &fixture{st: st, tasks: tsvc, exec: exec, runs: rsvc, dispatch: disp, workingRootBase: workingRootBase, archiveDir: archive}
 }
 
 func submitTask(t *testing.T, f *fixture) string {

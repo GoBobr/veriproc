@@ -208,18 +208,39 @@ func TestAPI_Stations_PauseUnpause_AuthAndDispatch(t *testing.T) {
 		t.Fatalf("paused = %v, want true", body["paused"])
 	}
 
+	resp, body = doReqJSONMap(t, "POST", a.srv.URL+"/api/v1/stations/UNKNOWN/pause", a.tok)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown station pause status = %d body=%v, want 400", resp.StatusCode, body)
+	}
+	if code := errCode(t, mustJSONBody(t, body)); code != "unknown_station" {
+		t.Fatalf("unknown station pause code = %s, want unknown_station", code)
+	}
+
 	taskID := a.submitOne(t)
 	a.tickN(t, 1)
 	taskRec, err := a.st.Tasks().Get(context.Background(), taskID)
 	if err != nil {
 		t.Fatalf("get task: %v", err)
 	}
-	runRec, err := a.st.Runs().Get(context.Background(), taskRec.LatestRunID)
-	if err != nil {
-		t.Fatalf("get run: %v", err)
+	if taskRec.State != "accepted" {
+		t.Fatalf("paused task state = %s, want accepted", taskRec.State)
 	}
-	if runRec.State != "ready" {
-		t.Fatalf("paused station run state = %s, want ready", runRec.State)
+	if taskRec.LatestRetryIndex.Valid {
+		t.Fatalf("paused task acquired retry index %d, want no run", taskRec.LatestRetryIndex.Int64)
+	}
+
+	since := time.Date(2025, 7, 3, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	resp, body = doReqJSONMap(t, "GET", a.srv.URL+"/api/v1/stations/SCENE-L2/summary?since="+since, a.tok)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("paused summary status = %d body=%v", resp.StatusCode, body)
+	}
+	summary := body["station"].(map[string]any)
+	if got := int(summary["queued_count"].(float64)); got != 1 {
+		t.Fatalf("paused queued_count = %d, want 1", got)
+	}
+	counts := summary["counts"].(map[string]any)
+	if got := int(counts["failure"].(float64)); got != 0 {
+		t.Fatalf("paused failure count = %d, want 0", got)
 	}
 
 	resp, body = doReqJSONMap(t, "POST", a.srv.URL+"/api/v1/stations/SCENE-L2/unpause", a.tok)
@@ -230,7 +251,14 @@ func TestAPI_Stations_PauseUnpause_AuthAndDispatch(t *testing.T) {
 		t.Fatalf("paused = %v, want false", body["paused"])
 	}
 	a.tickN(t, 1)
-	runRec, err = a.st.Runs().Get(context.Background(), taskRec.LatestRunID)
+	taskRec, err = a.st.Tasks().Get(context.Background(), taskID)
+	if err != nil {
+		t.Fatalf("get task after unpause: %v", err)
+	}
+	if !taskRec.LatestRetryIndex.Valid {
+		t.Fatalf("task has no run after unpause")
+	}
+	runRec, err := a.st.Runs().Get(context.Background(), taskRec.LatestRunID)
 	if err != nil {
 		t.Fatalf("get run after unpause: %v", err)
 	}

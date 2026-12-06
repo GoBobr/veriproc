@@ -130,12 +130,21 @@ runs rather than the total number of jobs accumulated over the instance's lifeti
 
 ## 11.7 Station pause/unpause
 
-Pausing a station stops admission of new work for it without affecting in-flight runs:
+Pausing a station stops admission of new work and dispatch of prepared runs for
+it without affecting in-flight execution:
 
 ```bash
 veriproc station pause <station_id>
 veriproc station unpause <station_id>
 ```
+
+Accepted tasks with no run remain accepted and visible as queued work; they are
+not input-resolved while held, so a temporary input gap cannot fail them during
+the pause. Already prepared `ready` runs remain undispatched, and dispatched or
+running jobs continue through polling and finalization. Unpausing releases both
+held tasks and ready runs automatically. Preparation that was already in flight
+when pause was requested is not rolled back, but any resulting ready run remains
+subject to the dispatch barrier.
 
 Use this to drain or hold a station during maintenance.
 
