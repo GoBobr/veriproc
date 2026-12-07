@@ -4,7 +4,7 @@
 
 ### Requirement: Control-plane background loop cadence
 
-The dispatcher loop MUST admit eligible unprepared accepted tasks, dispatch ready runs, poll active runs, and finalize runs whose jobs reach a terminal state. Admission MUST skip tasks whose destination station is paused; held tasks MUST remain accepted and become eligible after unpause without starving work for other stations. Adaptive cadence MUST back off when no work is found and MUST resume base cadence when work is found. Pause state MUST be resolved in batch per pass rather than per task or per run.
+The dispatcher loop MUST admit eligible unprepared accepted tasks, dispatch ready runs, poll active runs, and finalize runs whose jobs reach a terminal state. Admission MUST skip tasks whose destination station is paused, leaving them accepted and queued, and MUST NOT let paused work starve other stations. Adaptive cadence MUST back off when no work is found and resume base cadence when work is found. Pause state MUST be resolved in batch per pass.
 
 #### Scenario: Idle backoff
 - **GIVEN** a dispatcher pass that finds no work
