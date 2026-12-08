@@ -62,6 +62,17 @@ prepared `ready` runs stay undispatched, while dispatched and running jobs
 continue to completion. Unpause releases both held tasks and ready runs without
 resubmission.
 
+Accepted tasks that have never had a run remain visible in station summaries:
+they contribute to `queued_count` and appear as `kind=queued`, `state=accepted`
+occupants with a `task_id` but no `run_id` or `retry_index`. Such an occupant is
+task-backed, not a placeholder run. Run-backed occupants always carry
+`retry_index`, including an explicit `retry_index: 0` for r0; clients can use
+field presence to distinguish run identity from task-only occupancy. Once
+creation of a real run starts, normal run-backed occupancy supersedes it. Interval success/failure counters retain
+their run/execution-based semantics; a task that fails during preparation has
+no run to increment those counters and is instead visible through task records
+and the console station activity view's failed task-only section.
+
 ### Split groups
 | Method | Path | Purpose |
 |--------|------|---------|

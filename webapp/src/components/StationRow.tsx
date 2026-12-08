@@ -19,6 +19,19 @@ interface MenuState {
   items: ContextMenuItem[];
 }
 
+// A task-only occupant has neither run_id nor retry_index on the wire.
+// Real r0 runs have an explicit retry_index=0 and supersede task-only
+// occupancy even if an upstream omits the internal run_id.
+function isTaskOnly(slot: DashboardSlot): boolean {
+  return !!slot.task_id && !slot.run_id && slot.retry_index === undefined;
+}
+
+// Legacy servers may omit retry_index=0 for a real r0, but such a slot still
+// has run_id. Only call this after isTaskOnly has established run identity.
+function runRetryIndex(slot: DashboardSlot): number {
+  return slot.retry_index ?? 0;
+}
+
 // StationRow renders the operational dashboard row: fixed-width label,
 // horizontal slot strip, and per-interval success/failure counters.
 export function StationRow({ instanceID, row, onChanged }: Props) {
@@ -55,9 +68,16 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
         label: "Submit task…",
         onClick: () => setShowSubmit(true),
       });
-      // Cancel-all sweeps the station's non-terminal runs via the gateway;
-      // the pause state is deliberately never touched.
-      if (row.running_count + row.queued_count > 0) {
+      // Cancel-all sweeps real non-terminal runs only. Accepted no-run
+      // occupancy contributes to queued_count but must not advertise a
+      // cancel action that would have nothing to cancel.
+      const hasCancellableRun = slots.some(
+        (slot) =>
+          !!slot.task_id &&
+          !isTaskOnly(slot) &&
+          (slot.kind === "running" || slot.kind === "queued")
+      );
+      if (hasCancellableRun) {
         items.push({
           label: "Cancel all running",
           onClick: () => {
@@ -91,6 +111,7 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
   const onSlotContext = (e: MouseEvent, slot: DashboardSlot) => {
     e.preventDefault();
     if (slot.kind === "empty" || !slot.task_id) return;
+    const taskOnly = isTaskOnly(slot);
     const items: ContextMenuItem[] = [];
     if (!isOperator) {
       items.push({ label: "Read-only (viewer)", onClick: () => {}, disabled: true });
@@ -101,12 +122,15 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
         label: "Delete task…",
         onClick: () => setDeleteTaskID(slot.task_id!),
       });
-      if (slot.kind === "running" || slot.kind === "queued") {
+      // A held task has no run to cancel. Retry is valid for failed tasks
+      // that failed before run creation, but not for an accepted task that
+      // should remain queued.
+      if (!taskOnly && (slot.kind === "running" || slot.kind === "queued")) {
         items.push({
           label: "Cancel run",
           onClick: () => {
             void client
-              .cancelRun(instanceID, slot.task_id!, slot.retry_index)
+              .cancelRun(instanceID, slot.task_id!, runRetryIndex(slot))
               .then(onChanged);
           },
         });
@@ -123,9 +147,12 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
         items.push({
           label: "Hide from view",
           onClick: () => {
-            void client
-              .hideRun(instanceID, slot.task_id!, slot.retry_index, row.station_id)
-              .then(onChanged);
+            // Both paths only acknowledge dashboard visibility locally;
+            // neither mutates upstream task or run state.
+            void (taskOnly
+              ? client.hideTaskOnly(instanceID, slot.task_id!, row.station_id)
+              : client.hideRun(instanceID, slot.task_id!, runRetryIndex(slot), row.station_id)
+            ).then(onChanged);
           },
         });
       }
@@ -145,7 +172,9 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
     items.push({
       label: "Open task page",
       onClick: () => {
-        location.hash = taskHref(instanceID, slot.task_id!, slot.retry_index);
+        location.hash = taskOnly
+          ? taskHref(instanceID, slot.task_id!)
+          : taskHref(instanceID, slot.task_id!, runRetryIndex(slot));
       },
     });
     setMenu({ x: e.clientX, y: e.clientY, items });
@@ -153,7 +182,12 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
 
   const onSlotClick = (slot: DashboardSlot) => {
     if (slot.kind === "empty" || !slot.task_id) return;
-    window.open(taskHref(instanceID, slot.task_id, slot.retry_index), "_blank");
+    window.open(
+      isTaskOnly(slot)
+        ? taskHref(instanceID, slot.task_id)
+        : taskHref(instanceID, slot.task_id, runRetryIndex(slot)),
+      "_blank"
+    );
   };
 
   return (
@@ -168,18 +202,27 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
         {row.paused && <span class="paused-badge">PAUSED</span>}
       </div>
       <div class="slot-strip">
-        {slots.map((s, i) => (
-          <button
-            key={i}
-            class="slot"
-            data-kind={s.kind}
-            data-task={s.task_id || ""}
-            title={s.task_id ? `${s.kind}: ${s.task_id} r${s.retry_index}` : "empty"}
-            onClick={() => onSlotClick(s)}
-            onContextMenu={(e) => onSlotContext(e, s)}
-            aria-label={s.task_id ? `${s.kind} ${s.task_id}` : "empty slot"}
-          />
-        ))}
+        {slots.map((s, i) => {
+          const taskOnly = isTaskOnly(s);
+          const title = !s.task_id
+            ? "empty"
+            : taskOnly
+              ? `${s.kind}: ${s.task_id} (no run yet)`
+              : `${s.kind}: ${s.task_id} r${runRetryIndex(s)}`;
+          return (
+            <button
+              key={i}
+              class="slot"
+              data-kind={s.kind}
+              data-task={s.task_id || ""}
+              data-task-only={taskOnly ? "true" : undefined}
+              title={title}
+              onClick={() => onSlotClick(s)}
+              onContextMenu={(e) => onSlotContext(e, s)}
+              aria-label={s.task_id ? `${s.kind} ${s.task_id}${taskOnly ? " no run" : ""}` : "empty slot"}
+            />
+          );
+        })}
         {row.overflow > 0 && <span class="slot-overflow">+{row.overflow}</span>}
       </div>
       <div class="counters">

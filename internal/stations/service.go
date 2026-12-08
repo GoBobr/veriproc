@@ -33,10 +33,13 @@ type SummaryCounts struct {
 }
 
 type Slot struct {
-	Kind       string     `json:"kind"`
-	RunID      string     `json:"run_id,omitempty"`
+	Kind  string `json:"kind"`
+	RunID string `json:"run_id,omitempty"`
+	// RetryIndex is nil for task-only occupants. A non-nil pointer is used for
+	// every run-backed slot, including r0, so JSON presence is an unambiguous
+	// run-identity discriminator.
+	RetryIndex *int       `json:"retry_index,omitempty"`
 	TaskID     string     `json:"task_id,omitempty"`
-	RetryIndex int        `json:"retry_index,omitempty"`
 	State      string     `json:"state,omitempty"`
 	TerminalAt *time.Time `json:"terminal_at,omitempty"`
 }
@@ -310,9 +313,10 @@ func (s *Service) summaryForStation(ctx context.Context, base StationView, since
 	if err != nil {
 		return base, err
 	}
-	acceptedPage, err := s.store.Tasks().List(ctx, store.ListFilter{
+	acceptedNoRun, err := s.store.Tasks().List(ctx, store.ListFilter{
 		DestinationStationID: base.StationID,
 		State:                "accepted",
+		UnpreparedOnly:       true,
 		Limit:                200,
 	})
 	if err != nil {
@@ -321,12 +325,6 @@ func (s *Service) summaryForStation(ctx context.Context, base StationView, since
 
 	// Completed slots are never excluded by age: visibility pruning for
 	// display is owned by the console gateway.
-	queuedAcceptedNoRun := 0
-	for _, t := range acceptedPage.Items {
-		if !t.LatestRetryIndex.Valid {
-			queuedAcceptedNoRun++
-		}
-	}
 
 	running := make([]*store.RunRecord, 0)
 	completed := make([]*store.RunRecord, 0)
@@ -357,9 +355,12 @@ func (s *Service) summaryForStation(ctx context.Context, base StationView, since
 	sort.SliceStable(queued, func(i, j int) bool { return queued[i].TaskID < queued[j].TaskID })
 	sort.SliceStable(completed, func(i, j int) bool { return completed[i].TaskID < completed[j].TaskID })
 	sort.SliceStable(failed, func(i, j int) bool { return failed[i].TaskID < failed[j].TaskID })
+	sort.SliceStable(acceptedNoRun.Items, func(i, j int) bool {
+		return acceptedNoRun.Items[i].TaskID < acceptedNoRun.Items[j].TaskID
+	})
 
 	base.RunningCount = len(running)
-	base.QueuedCount = queuedAcceptedNoRun + len(queued)
+	base.QueuedCount = len(acceptedNoRun.Items) + len(queued)
 	base.LastRefresh = now
 
 	slots := make([]Slot, 0, slotCap)
@@ -368,7 +369,8 @@ func (s *Service) summaryForStation(ctx context.Context, base StationView, since
 			if len(slots) >= slotCap {
 				return
 			}
-			slot := Slot{Kind: kind, RunID: r.RunID, TaskID: r.TaskID, RetryIndex: r.RetryIndex, State: r.State}
+			retryIndex := r.RetryIndex
+			slot := Slot{Kind: kind, RunID: r.RunID, TaskID: r.TaskID, RetryIndex: &retryIndex, State: r.State}
 			if r.TerminalAt.Valid {
 				tm := r.TerminalAt.Time.UTC()
 				slot.TerminalAt = &tm
@@ -376,10 +378,25 @@ func (s *Service) summaryForStation(ctx context.Context, base StationView, since
 			slots = append(slots, slot)
 		}
 	}
+	appendTaskOnlyAccepted := func() {
+		for _, t := range acceptedNoRun.Items {
+			if len(slots) >= slotCap {
+				return
+			}
+			slots = append(slots, Slot{
+				Kind:   "queued",
+				TaskID: t.TaskID,
+				State:  "accepted",
+			})
+		}
+	}
+	// Current queued/active work and actionable failures come before
+	// completed history so a small summary cap cannot hide held admission.
 	appendSlots("running", running)
-	appendSlots("completed", completed)
 	appendSlots("queued", queued)
+	appendTaskOnlyAccepted()
 	appendSlots("failed", failed)
+	appendSlots("completed", completed)
 	base.Slots = slots
 	return base, nil
 }

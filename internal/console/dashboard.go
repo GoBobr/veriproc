@@ -22,12 +22,29 @@ const (
 // DashboardSlot is the UI-oriented expansion of one execution box on the
 // dashboard. Empty slots carry only Kind=empty.
 type DashboardSlot struct {
-	Kind       SlotKind   `json:"kind"`
-	RunID      string     `json:"run_id,omitempty"`
+	Kind  SlotKind `json:"kind"`
+	RunID string   `json:"run_id,omitempty"`
+	// RetryIndex is nil for task-only occupants, making the JSON field
+	// unambiguously absent. Real r0 slots carry a non-nil zero.
+	RetryIndex *int       `json:"retry_index,omitempty"`
 	TaskID     string     `json:"task_id,omitempty"`
-	RetryIndex int        `json:"retry_index"`
 	State      string     `json:"state,omitempty"`
 	TerminalAt *time.Time `json:"terminal_at,omitempty"`
+}
+
+// taskOnlyHiddenRetryIndex is the internal console-local acknowledgment key
+// for a failure that has no run. Real retry indexes are non-negative, so this
+// cannot collide with run-backed history.
+const taskOnlyHiddenRetryIndex = -1
+
+// summarySlotHiddenRetry maps a summary occupant to its console-local
+// hidden-acknowledgment key. Task-only failures use a reserved key; they never
+// claim a run retry index.
+func summarySlotHiddenRetry(s SummarySlot) int {
+	if s.TaskOnly {
+		return taskOnlyHiddenRetryIndex
+	}
+	return s.RetryIndex
 }
 
 // DashboardStationRow is the expanded UI model for one station row.
@@ -67,11 +84,12 @@ type DashboardInstance struct {
 // by the newer terminal time), so retried tasks cannot crowd out other
 // tasks within the visible slot count.
 //
-// Ordering rule:
+// Ordering rule (current/actionable work first so ephemeral completed
+// history cannot crowd it out of the visible slots):
 //  1. running, alphabetical by task ID
-//  2. completed (within visibility timeout), alphabetical by task ID
-//  3. queued, alphabetical by task ID
-//  4. failed/cancelled (not hidden), alphabetical by task ID
+//  2. queued (including accepted tasks with no run), alphabetical by task ID
+//  3. failed/cancelled (not hidden), alphabetical by task ID
+//  4. completed (within visibility timeout), alphabetical by task ID
 //  5. empty slots padding to visibleSlotCount
 //
 // completedVisibility prunes completed slots whose terminal time is older
@@ -106,7 +124,7 @@ func ExpandStationRow(
 		// Filter out hidden runs (console-local acknowledgment): failed, cancelled, or completed.
 		// The key refers to the task's latest run: hiding it hides the task's
 		// box entirely (older runs are never shown once superseded).
-		key := HiddenRunKey{InstanceID: instanceID, StationID: summary.StationID, TaskID: s.TaskID, RetryIndex: s.RetryIndex}
+		key := HiddenRunKey{InstanceID: instanceID, StationID: summary.StationID, TaskID: s.TaskID, RetryIndex: summarySlotHiddenRetry(s)}
 		if _, isHidden := hidden[key]; isHidden && (s.Kind == "failed" || s.Kind == "cancelled" || s.Kind == "completed") {
 			continue
 		}
@@ -114,9 +132,12 @@ func ExpandStationRow(
 			Kind:       SlotKind(s.Kind),
 			RunID:      s.RunID,
 			TaskID:     s.TaskID,
-			RetryIndex: s.RetryIndex,
 			State:      s.State,
 			TerminalAt: s.TerminalAt,
+		}
+		if !s.TaskOnly {
+			retryIndex := s.RetryIndex
+			slot.RetryIndex = &retryIndex
 		}
 		switch s.Kind {
 		case "running":
@@ -155,9 +176,9 @@ func ExpandStationRow(
 
 	ordered := make([]DashboardSlot, 0, visibleSlotCount)
 	ordered = append(ordered, running...)
-	ordered = append(ordered, completed...)
 	ordered = append(ordered, queued...)
 	ordered = append(ordered, failed...)
+	ordered = append(ordered, completed...)
 
 	total := len(ordered)
 	if total > visibleSlotCount {
@@ -200,22 +221,50 @@ func dedupeLatestRunPerTask(slots []SummarySlot) []SummarySlot {
 }
 
 // newestRun reports whether a represents a later run of the same task than b.
-// Ties on retry index fall back to the newer terminal time; a real run
-// (non-empty run_id) supersedes a synthetic runless-failed slot, which never
-// carries one.
+// Task-only observations never masquerade as runs, even when a real run
+// carries retry_index=0 or omits run_id. Once both observations are
+// run-backed, higher retry index wins, then newer terminal time.
 func newestRun(a, b SummarySlot) bool {
+	if a.TaskOnly != b.TaskOnly {
+		return !a.TaskOnly
+	}
+	if a.TaskOnly {
+		// If both observations are task-only, prefer a terminal failure over
+		// a stale accepted queue observation.
+		switch {
+		case a.TerminalAt == nil && b.TerminalAt == nil:
+			return taskOnlyPrecedence(a) > taskOnlyPrecedence(b)
+		case a.TerminalAt == nil:
+			return false
+		case b.TerminalAt == nil:
+			return true
+		default:
+			return a.TerminalAt.After(*b.TerminalAt)
+		}
+	}
 	if a.RetryIndex != b.RetryIndex {
 		return a.RetryIndex > b.RetryIndex
 	}
 	switch {
 	case a.TerminalAt == nil && b.TerminalAt == nil:
-		return a.RunID != "" && b.RunID == ""
+		return false
 	case a.TerminalAt == nil:
 		return false
 	case b.TerminalAt == nil:
 		return true
 	default:
 		return a.TerminalAt.After(*b.TerminalAt)
+	}
+}
+
+func taskOnlyPrecedence(s SummarySlot) int {
+	switch s.State {
+	case "failed", "cancelled":
+		return 3
+	case "complete":
+		return 2
+	default:
+		return 1
 	}
 }
 
@@ -286,12 +335,14 @@ func (g *Gateway) BuildInstanceDashboard(ctx context.Context, instanceID string,
 // The call is best-effort: errors from ListTasks are silently ignored to
 // avoid degrading the whole dashboard.
 func (g *Gateway) injectRunlessFailed(ctx context.Context, inst *upstreamInstance, summary StationSummary, since time.Time) StationSummary {
-	// Build the set of task IDs already represented in the slot list so we
-	// don't double-count tasks that have runs.
-	knownTasks := make(map[string]struct{}, len(summary.Slots))
+	// Build the set of task IDs already represented by a real run so failed
+	// enrichment cannot duplicate run-backed history. Stale accepted
+	// task-only occupants must NOT suppress a fresher failure from the task
+	// list; dedupe resolves those two no-run observations.
+	knownRunTasks := make(map[string]struct{}, len(summary.Slots))
 	for _, sl := range summary.Slots {
-		if sl.TaskID != "" {
-			knownTasks[sl.TaskID] = struct{}{}
+		if sl.TaskID != "" && !sl.TaskOnly {
+			knownRunTasks[sl.TaskID] = struct{}{}
 		}
 	}
 
@@ -306,9 +357,9 @@ func (g *Gateway) injectRunlessFailed(ctx context.Context, inst *upstreamInstanc
 
 	for _, t := range tasks {
 		taskID, _ := t["task_id"].(string)
-		_, alreadyShown := knownTasks[taskID]
+		_, alreadyShown := knownRunTasks[taskID]
 		if taskID == "" || alreadyShown {
-			continue // already shown via a run slot
+			continue // already shown via a real run slot
 		}
 		// Skip if the task has any runs (latest_retry_index != null).
 		// JSON null unmarshals as nil in map[string]any; a real value is float64.
@@ -325,10 +376,10 @@ func (g *Gateway) injectRunlessFailed(ctx context.Context, inst *upstreamInstanc
 		}
 		// Check if hidden.
 		summary.Slots = append(summary.Slots, SummarySlot{
-			Kind:       "failed",
-			TaskID:     taskID,
-			RetryIndex: 0,
-			State:      "failed",
+			Kind:     "failed",
+			TaskID:   taskID,
+			State:    "failed",
+			TaskOnly: true,
 		})
 	}
 	return summary

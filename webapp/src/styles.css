@@ -646,6 +646,41 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 .status-btn[data-kind="cancelled"] { background: var(--slot-cancelled); }
 .status-btn:hover { opacity: 0.85; }
 
+/* Task-only station activity: accepted/held tasks and failures that never
+   created a run. Kept outside the run table and its selection/pagination. */
+.task-only-activity {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.task-only-section {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  overflow: hidden;
+}
+.task-only-section h3 {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+}
+.task-only-section.queued h3 { border-left: 3px solid var(--slot-queued); }
+.task-only-section.failed h3 { border-left: 3px solid var(--slot-failed); }
+.task-only-table td { vertical-align: top; }
+.task-only-table .task-only-detail {
+  min-width: 260px;
+  max-width: 680px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.task-only-table .actions-col { white-space: nowrap; }
+.task-only-section .status-btn { cursor: default; }
+
 .station-empty {
   padding: 40px;
   text-align: center;

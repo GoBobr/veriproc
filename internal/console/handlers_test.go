@@ -65,12 +65,17 @@ type fakeUpstream struct {
 	cancelScript map[string]error
 	// lastCancelReason records the body of the most recent CancelRun call.
 	lastCancelReason map[string]any
-	deleteErr    error
-	deletedRuns  []deletedCall
-	deletedTasks []deletedCall
-	taskRuns     map[string][]map[string]any
-	tasks        map[string]map[string]any
-	runs         map[string]map[string]any
+	deleteErr        error
+	deletedRuns      []deletedCall
+	deletedTasks     []deletedCall
+	taskRuns         map[string][]map[string]any
+	tasks            map[string]map[string]any
+	taskList         []map[string]any
+	taskListErr      error
+	taskQueries      []url.Values
+	runs             map[string]map[string]any
+	runQueries       []url.Values
+	runsNextCursor   string
 	// stationConfigs serves GET /stations/{id}/config for the proxy test.
 	stationConfigs map[string]map[string]any
 	stationCfgErr  error
@@ -139,10 +144,40 @@ func (f *fakeUpstream) RetryTask(_ context.Context, taskID string, _ map[string]
 	f.retryCalls++
 	return map[string]any{"task_id": taskID, "retry": true}, nil
 }
-func (f *fakeUpstream) ListTasks(_ context.Context, _ url.Values) ([]map[string]any, error) {
-	return nil, nil
+func (f *fakeUpstream) ListTasks(_ context.Context, query url.Values) ([]map[string]any, error) {
+	f.mu.Lock()
+	f.taskQueries = append(f.taskQueries, query)
+	f.mu.Unlock()
+	if f.taskListErr != nil {
+		return nil, f.taskListErr
+	}
+	stationID := query.Get("station_id")
+	state := query.Get("state")
+	out := make([]map[string]any, 0, len(f.taskList))
+	for _, task := range f.taskList {
+		if stationID != "" {
+			if sid, _ := task["station_id"].(string); sid != "" && sid != stationID {
+				continue
+			}
+		}
+		if state != "" {
+			if got, _ := task["state"].(string); got != state {
+				continue
+			}
+		}
+		out = append(out, task)
+	}
+	return out, nil
 }
 func (f *fakeUpstream) ListRuns(_ context.Context, query url.Values) (RunsListResponse, error) {
+	f.mu.Lock()
+	qcopy := make(url.Values, len(query))
+	for k, v := range query {
+		qcopy[k] = append([]string(nil), v...)
+	}
+	f.runQueries = append(f.runQueries, qcopy)
+	f.mu.Unlock()
+
 	stationID := query.Get("station_id")
 	var items []map[string]any
 	for _, r := range f.runs {
@@ -151,10 +186,11 @@ func (f *fakeUpstream) ListRuns(_ context.Context, query url.Values) (RunsListRe
 		}
 	}
 	return RunsListResponse{
-		Items:    items,
-		PageSize: 50,
-		Ordering: "run_id DESC, run_id DESC",
-		Filters:  map[string]string{"station_id": stationID},
+		Items:      items,
+		PageSize:   50,
+		Ordering:   "run_id DESC, run_id DESC",
+		Filters:    map[string]string{"station_id": stationID},
+		NextCursor: f.runsNextCursor,
 	}, nil
 }
 func (f *fakeUpstream) ListTaskRuns(_ context.Context, taskID string) ([]map[string]any, error) {
@@ -175,6 +211,7 @@ func (f *fakeUpstream) ListRunArtifacts(_ context.Context, _ string) (map[string
 func (f *fakeUpstream) ListRunLogs(_ context.Context, _ string) (map[string]any, error) {
 	return map[string]any{"items": []any{}}, nil
 }
+
 // cancelRunLocked records a cancellation request and, when the run is known
 // and non-terminal, transitions it to the cancelled state, mirroring
 // upstream behavior so cancel-then-delete orchestration flows in tests.
@@ -507,6 +544,48 @@ func TestRouter_HideRunIdempotentAndAudited(t *testing.T) {
 	}
 }
 
+func TestRouter_HideTaskOnlyUsesTaskAckKey(t *testing.T) {
+	gw, db := newTestGateway(t, &fakeUpstream{})
+	rt := gw.Router(nil)
+	for i := 0; i < 2; i++ {
+		rr := httptest.NewRecorder()
+		rt.ServeHTTP(rr, authedRequest("POST", "/api/console/instances/vp1/tasks/FAILED-NO-RUN/hide?station_id=STA", "operatortok", strings.NewReader("{}")))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d body=%s", rr.Code, rr.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["task_only"] != true {
+			t.Errorf("hide response = %v, want task_only=true", body)
+		}
+		if _, present := body["retry_index"]; present {
+			t.Errorf("task-only hide response fabricated retry_index: %v", body)
+		}
+	}
+	hidden, err := db.HiddenForStation(context.Background(), "vp1", "STA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := hidden[HiddenRunKey{
+		InstanceID: "vp1", StationID: "STA", TaskID: "FAILED-NO-RUN",
+		RetryIndex: taskOnlyHiddenRetryIndex,
+	}]; !ok {
+		t.Fatalf("task-only hidden key missing: %+v", hidden)
+	}
+}
+
+func TestRouter_HideRunRejectsNegativeRetry(t *testing.T) {
+	gw, _ := newTestGateway(t, &fakeUpstream{})
+	rt := gw.Router(nil)
+	rr := httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("POST", "/api/console/instances/vp1/tasks/TASK-1/runs/-1/hide?station_id=STA", "operatortok", strings.NewReader("{}")))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body=%s, want 400", rr.Code, rr.Body.String())
+	}
+}
+
 func TestRouter_HideStationFailures(t *testing.T) {
 	fake := &fakeUpstream{
 		summary: StationsSummary{Items: []StationSummary{{
@@ -517,6 +596,10 @@ func TestRouter_HideStationFailures(t *testing.T) {
 				{Kind: "running", TaskID: "TASK-3", RetryIndex: 0, State: "running"},
 			},
 		}}},
+		taskList: []map[string]any{{
+			"task_id": "FAILED-NO-RUN", "station_id": "STA", "state": "failed",
+			"latest_retry_index": nil,
+		}},
 	}
 	gw, db := newTestGateway(t, fake)
 	rt := gw.Router(nil)
@@ -529,8 +612,14 @@ func TestRouter_HideStationFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hidden) != 2 {
-		t.Fatalf("hidden = %d, want 2", len(hidden))
+	if len(hidden) != 3 {
+		t.Fatalf("hidden = %d, want 2 run-backed plus 1 task-only failure", len(hidden))
+	}
+	if _, ok := hidden[HiddenRunKey{
+		InstanceID: "vp1", StationID: "STA", TaskID: "FAILED-NO-RUN",
+		RetryIndex: taskOnlyHiddenRetryIndex,
+	}]; !ok {
+		t.Fatalf("runless failure missing reserved hidden key: %+v", hidden)
 	}
 }
 
@@ -675,6 +764,159 @@ func TestRouter_ListStationRuns(t *testing.T) {
 	}
 	if resp.Ordering == "" {
 		t.Error("expected non-empty ordering")
+	}
+	if resp.TaskOnly == nil || len(resp.TaskOnly) != 0 {
+		t.Errorf("task_only = %#v, want non-nil empty collection", resp.TaskOnly)
+	}
+}
+
+func TestRouter_ListStationRuns_TaskOnlyActivity(t *testing.T) {
+	fake := &fakeUpstream{
+		runs: map[string]map[string]any{},
+		taskList: []map[string]any{
+			{
+				"task_id": "HELD", "station_id": "StationA", "state": "accepted",
+				"latest_retry_index": nil, "created_at": "2026-05-28T09:00:00Z",
+				"start": "2026-05-28T08:00:00Z", "end": "2026-05-28T08:03:00Z",
+			},
+			{
+				"task_id": "FAILED-BEFORE-RUN", "station_id": "StationA", "state": "failed",
+				"latest_retry_index": nil, "created_at": "2026-05-28T10:00:00Z",
+				"failure_summary": "mandatory input SCE_2__CSM______ is missing",
+			},
+			{
+				"task_id": "HAS-RUN", "station_id": "StationA", "state": "accepted",
+				"latest_retry_index": float64(0),
+			},
+		},
+	}
+	gw, _ := newTestGateway(t, fake)
+	rt := gw.Router(nil)
+	rr := httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/stations/StationA/runs?limit=10", "viewertok", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("listStationRuns = %d body=%s", rr.Code, rr.Body.String())
+	}
+	var resp RunsListResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.TaskOnly) != 2 {
+		t.Fatalf("task_only = %+v, want accepted and failed no-run tasks only", resp.TaskOnly)
+	}
+	if got := resp.TaskOnly[0]; got.TaskID != "HELD" || got.State != "accepted" || got.Start == "" || got.End == "" {
+		t.Errorf("accepted task-only = %+v", got)
+	}
+	if got := resp.TaskOnly[1]; got.TaskID != "FAILED-BEFORE-RUN" || got.State != "failed" || !strings.Contains(got.FailureSummary, "missing") {
+		t.Errorf("failed task-only = %+v, want failure summary", got)
+	}
+	if len(fake.taskQueries) != 2 {
+		t.Fatalf("task queries = %d, want accepted and failed lookups", len(fake.taskQueries))
+	}
+	for _, q := range fake.taskQueries {
+		if q.Get("station_id") != "StationA" || q.Get("limit") != "200" {
+			t.Errorf("task query = %v, want scoped bounded lookup", q)
+		}
+	}
+}
+
+func TestRouter_ListStationRuns_TaskOnlyHonorsStateFilter(t *testing.T) {
+	fake := &fakeUpstream{
+		taskList: []map[string]any{
+			{"task_id": "HELD", "station_id": "StationA", "state": "accepted", "latest_retry_index": nil},
+			{"task_id": "FAILED", "station_id": "StationA", "state": "failed", "latest_retry_index": nil},
+		},
+	}
+	gw, _ := newTestGateway(t, fake)
+	rt := gw.Router(nil)
+
+	rr := httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/stations/StationA/runs?state=failed", "viewertok", nil))
+	var resp RunsListResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.TaskOnly) != 1 || resp.TaskOnly[0].TaskID != "FAILED" {
+		t.Fatalf("failed-filter task_only = %+v", resp.TaskOnly)
+	}
+
+	fake.taskQueries = nil
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/stations/StationA/runs?state=running", "viewertok", nil))
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.TaskOnly) != 0 {
+		t.Fatalf("running-filter task_only = %+v, want none", resp.TaskOnly)
+	}
+	if len(fake.taskQueries) != 0 {
+		t.Fatalf("running filter issued task-only queries: %v", fake.taskQueries)
+	}
+}
+
+func TestRouter_ListStationRuns_TaskOnlyDoesNotChangeRunPagination(t *testing.T) {
+	fake := &fakeUpstream{
+		runs: map[string]map[string]any{
+			"run-1": {
+				"run_id": "run-1", "task_id": "TASK-A", "station_id": "StationA",
+				"state": "complete", "retry_index": float64(0),
+			},
+		},
+		runsNextCursor: "next-page-token",
+		taskList: []map[string]any{
+			{"task_id": "HELD", "station_id": "StationA", "state": "accepted", "latest_retry_index": nil},
+			{"task_id": "FAILED", "station_id": "StationA", "state": "failed", "latest_retry_index": nil},
+		},
+	}
+	gw, _ := newTestGateway(t, fake)
+	rt := gw.Router(nil)
+	rr := httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/stations/StationA/runs?cursor=page-2&sort=created_at&order=ASC&limit=1", "viewertok", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("listStationRuns = %d body=%s", rr.Code, rr.Body.String())
+	}
+	var resp RunsListResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Items) != 1 || resp.Items[0]["run_id"] != "run-1" {
+		t.Fatalf("run page items = %+v, want upstream page unchanged", resp.Items)
+	}
+	if resp.NextCursor != "next-page-token" {
+		t.Errorf("next_cursor = %q, want upstream cursor unchanged", resp.NextCursor)
+	}
+	if len(resp.TaskOnly) != 2 {
+		t.Errorf("task_only = %+v, want task activity alongside the requested run page", resp.TaskOnly)
+	}
+	if len(fake.runQueries) != 1 {
+		t.Fatalf("run queries = %d, want one upstream run-list call", len(fake.runQueries))
+	}
+	q := fake.runQueries[0]
+	for key, want := range map[string]string{
+		"station_id": "StationA", "cursor": "page-2", "sort": "created_at",
+		"order": "ASC", "limit": "1",
+	} {
+		if got := q.Get(key); got != want {
+			t.Errorf("upstream run query %s = %q, want %q (all: %v)", key, got, want, q)
+		}
+	}
+}
+
+func TestRouter_ListStationRuns_TaskOnlyFailureIsBestEffort(t *testing.T) {
+	fake := &fakeUpstream{taskListErr: errors.New("task list unavailable")}
+	gw, _ := newTestGateway(t, fake)
+	rt := gw.Router(nil)
+	rr := httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/stations/StationA/runs", "viewertok", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s, task enrichment must not fail runs", rr.Code, rr.Body.String())
+	}
+	var resp RunsListResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.TaskOnly == nil || len(resp.TaskOnly) != 0 {
+		t.Fatalf("task_only = %#v, want empty on best-effort failure", resp.TaskOnly)
 	}
 }
 

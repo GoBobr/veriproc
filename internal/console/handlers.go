@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -382,11 +383,11 @@ func writeDeleteOrchestrationError(w http.ResponseWriter, err error) {
 // cancelAllOutcome describes what happened to one run during a station
 // cancel-all sweep.
 type cancelAllOutcome struct {
-	RunID    string `json:"run_id"`
-	TaskID   string `json:"task_id"`
-	Retry    int    `json:"retry_index"`
-	State    string `json:"state"`
-	Reason   string `json:"reason,omitempty"`
+	RunID  string `json:"run_id"`
+	TaskID string `json:"task_id"`
+	Retry  int    `json:"retry_index"`
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // handleStationCancelAll cancels every non-terminal run on a station by
@@ -469,10 +470,10 @@ func (g *Gateway) handleStationCancelAll(w http.ResponseWriter, r *http.Request)
 	}
 	g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, StationID: stationID, Action: "cancel_all", Status: status, Message: msg})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"station_id":  stationID,
-		"cancelled":   len(cancelled),
-		"skipped":     len(skipped),
-		"failed":      len(failed),
+		"station_id":     stationID,
+		"cancelled":      len(cancelled),
+		"skipped":        len(skipped),
+		"failed":         len(failed),
 		"cancelled_runs": cancelled,
 		"skipped_runs":   skipped,
 		"failed_runs":    failed,
@@ -620,8 +621,8 @@ func (g *Gateway) handleHideRun(w http.ResponseWriter, r *http.Request) {
 	instanceID := r.PathValue("instance_id")
 	taskID := r.PathValue("task_id")
 	retryIndex, err := strconv.Atoi(r.PathValue("retry_index"))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", "retry_index must be integer")
+	if err != nil || retryIndex < 0 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "retry_index must be a non-negative integer")
 		return
 	}
 	if _, ok := g.instance(instanceID); !ok {
@@ -653,6 +654,41 @@ func (g *Gateway) handleHideRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"hidden": true, "task_id": taskID, "retry_index": retryIndex})
 }
 
+// handleHideTaskOnly acknowledges a dashboard failure that has no run. It
+// uses a reserved console-local key rather than requiring the caller to
+// fabricate a run retry index. No upstream task or run state is changed.
+func (g *Gateway) handleHideTaskOnly(w http.ResponseWriter, r *http.Request) {
+	instanceID := r.PathValue("instance_id")
+	taskID := r.PathValue("task_id")
+	if _, ok := g.instance(instanceID); !ok {
+		writeErr(w, http.StatusNotFound, "unknown_instance", "instance not configured")
+		return
+	}
+	stationID := r.URL.Query().Get("station_id")
+	if stationID == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "station_id is required (query param)")
+		return
+	}
+	p, _ := PrincipalFromContext(r.Context())
+	key := HiddenRunKey{
+		InstanceID: instanceID,
+		StationID:  stationID,
+		TaskID:     taskID,
+		RetryIndex: taskOnlyHiddenRetryIndex,
+	}
+	if err := g.db.HideRun(r.Context(), key, p.Subject, g.now()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	g.audit(r.Context(), AuditEntry{
+		Subject: p.Subject, InstanceID: instanceID, StationID: stationID,
+		TaskID: taskID, Action: "hide", Status: "ok", Message: "task-only failure",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"hidden": true, "task_id": taskID, "task_only": true,
+	})
+}
+
 func (g *Gateway) handleHideStationFailures(w http.ResponseWriter, r *http.Request) {
 	instanceID := r.PathValue("instance_id")
 	stationID := r.PathValue("station_id")
@@ -674,7 +710,7 @@ func (g *Gateway) handleHideStationFailures(w http.ResponseWriter, r *http.Reque
 		if slot.TaskID == "" || (slot.Kind != "failed" && slot.Kind != "cancelled") {
 			continue
 		}
-		key := HiddenRunKey{InstanceID: instanceID, StationID: stationID, TaskID: slot.TaskID, RetryIndex: slot.RetryIndex}
+		key := HiddenRunKey{InstanceID: instanceID, StationID: stationID, TaskID: slot.TaskID, RetryIndex: summarySlotHiddenRetry(slot)}
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -745,9 +781,80 @@ func (g *Gateway) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// taskOnlyActivity fetches recent accepted/failed tasks which never created
+// a run. Task records are a bounded, best-effort side collection: failures
+// return an empty collection and never fail the station's run list. A
+// run-state filter only includes task-only records of the same state.
+func (g *Gateway) taskOnlyActivity(ctx context.Context, inst *upstreamInstance, stationID, stateFilter string) []TaskOnlyActivity {
+	states := make([]string, 0, 2)
+	switch stateFilter {
+	case "":
+		states = append(states, "accepted", "failed")
+	case "accepted", "failed":
+		states = append(states, stateFilter)
+	default:
+		return []TaskOnlyActivity{}
+	}
+
+	out := make([]TaskOnlyActivity, 0)
+	seen := make(map[string]struct{})
+	for _, state := range states {
+		q := url.Values{}
+		q.Set("station_id", stationID)
+		q.Set("state", state)
+		q.Set("limit", "200")
+		items, err := inst.client.ListTasks(ctx, q)
+		if err != nil {
+			continue
+		}
+		for _, task := range items {
+			taskID, _ := task["task_id"].(string)
+			if taskID == "" {
+				continue
+			}
+			if _, duplicate := seen[taskID]; duplicate {
+				continue
+			}
+			// JSON null (and an absent key) means the task has never had a
+			// run. A numeric value, including zero, is real run identity.
+			if task["latest_retry_index"] != nil {
+				continue
+			}
+			actualState, _ := task["state"].(string)
+			if actualState != state {
+				continue
+			}
+			item := TaskOnlyActivity{
+				TaskID:         taskID,
+				State:          actualState,
+				FailureSummary: stringField(task, "failure_summary"),
+				CreatedAt:      stringField(task, "created_at"),
+				Start:          stringField(task, "start"),
+				End:            stringField(task, "end"),
+			}
+			out = append(out, item)
+			seen[taskID] = struct{}{}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].State != out[j].State {
+			return out[i].State < out[j].State
+		}
+		return out[i].TaskID < out[j].TaskID
+	})
+	return out
+}
+
+func stringField(m map[string]any, key string) string {
+	v, _ := m[key].(string)
+	return v
+}
+
 // handleListStationRuns proxies a run-list query to the upstream instance,
 // scoped to a specific station. It passes through pagination, sorting, and
-// state filter query params and returns the upstream response as-is.
+// state filter query params. The response additionally carries accepted and
+// failed tasks that never created a run so station activity remains truthful
+// during an admission hold or after pre-run preparation failure.
 func (g *Gateway) handleListStationRuns(w http.ResponseWriter, r *http.Request) {
 	instanceID := r.PathValue("instance_id")
 	stationID := r.PathValue("station_id")
@@ -757,15 +864,17 @@ func (g *Gateway) handleListStationRuns(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	q := r.URL.Query()
+	stateFilter := q.Get("state")
 	q.Set("station_id", stationID)
 	out, err := inst.client.ListRuns(r.Context(), q)
 	if err != nil {
 		writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
 		return
 	}
+	out.TaskOnly = g.taskOnlyActivity(r.Context(), inst, stationID, stateFilter)
 	// Best-effort: also surface the station's paused state so the station
 	// view can render a state-aware pause toggle. A summary failure never
-		// fails the run list itself.
+	// fails the run list itself.
 	if sum, serr := inst.client.StationSummary(r.Context(), stationID, time.Time{}); serr == nil {
 		paused := sum.Paused
 		out.Paused = &paused

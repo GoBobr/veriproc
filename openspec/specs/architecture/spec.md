@@ -21,7 +21,8 @@ and an execution layer that translates a run into a concrete scheduler job and e
 The database MUST be authoritative for control state, the shared filesystem for artifact bytes, the scheduler for job admission and runtime status, and the science algorithm only for files it writes inside the working root.
 
 ### Requirement: Control-plane background loop cadence
-The dispatcher loop MUST admit unprepared accepted tasks, dispatch ready runs, poll active runs, and finalize runs whose jobs reached a terminal state. A conforming implementation SHOULD use an adaptive cadence: the tick interval MAY back off when a pass finds no work and MUST return to the base cadence as soon as work is found. Station pause state SHOULD be resolved in batch per pass rather than per run.
+
+The dispatcher loop MUST admit eligible unprepared accepted tasks, dispatch ready runs, poll active runs, and finalize runs whose jobs reach a terminal state. Admission MUST skip tasks whose destination station is paused, leaving them accepted and queued, and MUST NOT let paused work starve other stations. Adaptive cadence MUST back off when no work is found and resume base cadence when work is found. Pause state MUST be resolved in batch per pass.
 
 #### Scenario: Idle backoff
 - **GIVEN** a dispatcher pass that finds no work
@@ -30,13 +31,30 @@ The dispatcher loop MUST admit unprepared accepted tasks, dispatch ready runs, p
 
 #### Scenario: Work found resumes cadence
 - **GIVEN** a dispatcher in backed-off cadence
-- **WHEN** a subsequent pass finds work
+- **WHEN** a subsequent pass finds admissible work
 - **THEN** the tick interval returns to the base cadence immediately
+
+#### Scenario: Paused destination is not admitted
+- **GIVEN** an accepted task with no run whose destination station is paused
+- **WHEN** a dispatcher admission pass observes the pause
+- **THEN** the task is not prepared and remains accepted with no run
+- **AND** no working root or preparation failure is created for it
+
+#### Scenario: Paused work does not starve other destinations
+- **GIVEN** enough accepted tasks on paused stations to fill an admission batch
+- **AND** an accepted task on an unpaused station that is eligible for admission
+- **WHEN** a dispatcher admission pass executes
+- **THEN** the eligible task on the unpaused station is admitted in that pass
+
+#### Scenario: Unpause makes held work admissible
+- **GIVEN** accepted tasks that were skipped because their destination station was paused
+- **WHEN** the station is unpaused and a dispatcher admission pass executes
+- **THEN** those tasks are eligible for normal preparation without resubmission
 
 #### Scenario: Batched pause resolution
 - **GIVEN** multiple stations with pending pause state
 - **WHEN** a dispatcher pass executes
-- **THEN** pause state is resolved once per pass in batch, not once per run
+- **THEN** pause state is resolved in batch, not once per task or run
 
 ### Requirement: High-level component responsibilities
 

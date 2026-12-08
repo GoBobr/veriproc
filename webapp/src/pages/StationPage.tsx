@@ -4,7 +4,7 @@ import { useFetch, usePoll } from "../state/poll";
 import { taskHref } from "../state/router";
 import { StationConfigDialog } from "../components/StationConfigDialog";
 import { DeleteDialog, type DeleteTarget } from "../components/DeleteDialog";
-import type { StationRun, StationRunsResponse } from "../api/types";
+import type { StationRun, StationRunsResponse, TaskOnlyActivity } from "../api/types";
 
 interface Props {
   instanceID: string;
@@ -73,6 +73,119 @@ function elapsedToSeconds(s: string): number {
   return -1;
 }
 
+interface TaskOnlyTableProps {
+  title: string;
+  kind: "queued" | "failed";
+  items: TaskOnlyActivity[];
+  instanceID: string;
+  paused?: boolean;
+  isOperator: boolean;
+  onRetry: (taskID: string) => void;
+  onDelete: (taskID: string) => void;
+}
+
+// TaskOnlyTable renders accepted/failed tasks that never created a run.
+// These are deliberately not StationRun rows: they never participate in run
+// sorting, pagination, selection, cancel, logs, or working-root actions.
+function TaskOnlyTable({
+  title,
+  kind,
+  items,
+  instanceID,
+  paused,
+  isOperator,
+  onRetry,
+  onDelete,
+}: TaskOnlyTableProps) {
+  if (items.length === 0) return null;
+  return (
+    <section class={`task-only-section ${kind}`} data-testid={`task-only-${kind}`}>
+      <h3>{title}</h3>
+      <table class="station-table task-only-table">
+        <thead>
+          <tr>
+            <th>Task ID</th>
+            <th>State</th>
+            <th>Created</th>
+            <th>Window</th>
+            <th>Details</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((task) => (
+            <tr key={task.task_id} data-task-id={task.task_id}>
+              <td class="run-id-cell">
+                <a
+                  href={taskHref(instanceID, task.task_id)}
+                  target="_blank"
+                  rel="noopener"
+                  title="open task without a run"
+                >
+                  {task.task_id}
+                </a>
+              </td>
+              <td>
+                <span class={`status-btn ${kind}`} data-kind={kind}>
+                  {task.state}
+                </span>
+              </td>
+              <td class="mono">{fmtTime(task.created_at)}</td>
+              <td class="mono">
+                {task.start || task.end
+                  ? `${fmtTime(task.start)} → ${fmtTime(task.end)}`
+                  : "—"}
+              </td>
+              <td class="task-only-detail">
+                {kind === "failed"
+                  ? task.failure_summary || "Task failed before a run was created."
+                  : paused
+                    ? "Station paused — accepted task is held before admission; no run yet."
+                    : "Accepted and waiting for admission; no run has been created yet."}
+              </td>
+              <td class="actions-col">
+                <button
+                  class="secondary small task-open"
+                  title="open task without a run"
+                  onClick={() =>
+                    window.open(taskHref(instanceID, task.task_id), "_blank")
+                  }
+                >
+                  Open
+                </button>
+                {isOperator && kind === "failed" && (
+                  <>
+                    {" "}
+                    <button
+                      class="secondary small task-retry"
+                      title="retry this task"
+                      onClick={() => onRetry(task.task_id)}
+                    >
+                      Retry
+                    </button>
+                  </>
+                )}
+                {isOperator && (
+                  <>
+                    {" "}
+                    <button
+                      class="icon-btn task-delete"
+                      title="delete this task"
+                      onClick={() => onDelete(task.task_id)}
+                    >
+                      🗑
+                    </button>
+                  </>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
 export function StationPage({ instanceID, stationID }: Props) {
   const { client, session } = useAuth();
   const isOperator = session?.role === "operator";
@@ -128,6 +241,11 @@ export function StationPage({ instanceID, stationID }: Props) {
   // paused is a best-effort field supplied by the gateway via the station
   // summary; undefined means the state is unknown (badge hidden).
   const paused = data?.paused;
+  // Task-only activity is independent of run cursor pagination and remains
+  // available while the operator changes run pages.
+  const taskOnly = data?.task_only ?? [];
+  const acceptedTaskOnly = taskOnly.filter((task) => task.state === "accepted");
+  const failedTaskOnly = taskOnly.filter((task) => task.state === "failed");
 
   // Elapsed is a computed field (from jobs, not a DB column), so sorting by
   // it is done client-side within the current page. All other sort columns
@@ -210,6 +328,11 @@ export function StationPage({ instanceID, stationID }: Props) {
     for (const run of targets) {
       await client.cancelRun(instanceID, run.task_id, run.retry_index).catch(() => {});
     }
+    runsQ.refresh();
+  };
+
+  const retryTaskOnly = async (taskID: string) => {
+    await client.retryTask(instanceID, taskID).catch(() => {});
     runsQ.refresh();
   };
 
@@ -313,9 +436,38 @@ export function StationPage({ instanceID, stationID }: Props) {
         />
       )}
 
+      {(acceptedTaskOnly.length > 0 || failedTaskOnly.length > 0) && (
+        <div class="task-only-activity">
+          <TaskOnlyTable
+            title="Queued — no run yet"
+            kind="queued"
+            items={acceptedTaskOnly}
+            instanceID={instanceID}
+            paused={paused}
+            isOperator={isOperator}
+            onRetry={(taskID) => void retryTaskOnly(taskID)}
+            onDelete={(taskID) => setDeleteTargets([{ taskID }])}
+          />
+          <TaskOnlyTable
+            title="Failed before run creation"
+            kind="failed"
+            items={failedTaskOnly}
+            instanceID={instanceID}
+            paused={paused}
+            isOperator={isOperator}
+            onRetry={(taskID) => void retryTaskOnly(taskID)}
+            onDelete={(taskID) => setDeleteTargets([{ taskID }])}
+          />
+        </div>
+      )}
+
       <div class="station-table-wrap">
         {runs.length === 0 && !runsQ.loading ? (
-          <div class="station-empty">No runs found for this station.</div>
+          taskOnly.length === 0 ? (
+            <div class="station-empty">No runs or pending tasks found for this station.</div>
+          ) : (
+            <div class="station-empty">No runs on this page; task activity is shown above.</div>
+          )
         ) : (
           <table class="station-table">
             <thead>

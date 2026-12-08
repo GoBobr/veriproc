@@ -109,12 +109,13 @@ success and failure counters on the right.
 
 - **GIVEN** visible slot occupants (one per task)
 - **WHEN** they are ordered
-- **THEN** the ordering MUST be deterministic: tasks with running runs oldest first by run start time, tasks with
-  completed runs within the visibility timeout newest first by terminal timestamp, queued or accepted tasks oldest first by
-  task creation time, failed or cancelled tasks still visible newest first by
-  terminal timestamp, then empty slots
+- **THEN** the ordering MUST be deterministic and current/actionable work MUST precede ephemeral completed
+  history: tasks with running runs, queued or accepted tasks including task-only accepted tasks, failed or
+  cancelled tasks still visible, completed tasks within the visibility timeout, then empty slots
 - **AND** if an occupant lacks terminal or creation timestamps the gateway MAY use another stable deterministic
-  fallback such as upstream list order or retry index
+  fallback such as upstream list order, task ID, or retry index
+- **AND** this ordering MUST be applied before visible-slot truncation so accepted task-only occupancy and
+  actionable failures are not hidden behind completed history
 
 #### Scenario: Overflow badge
 
@@ -290,9 +291,9 @@ for ASCII or UTF-8 text files including logs, and metadata plus a download actio
 
 ### Requirement: Station Activity Table
 
-Clicking a station label SHALL open a station activity page in a new browser tab displaying a paginated,
-sortable table of all runs for that station, with per-row cancel and delete actions and a select mode for
-batch operations.
+Clicking a station label SHALL open a station activity page in a new browser tab displaying task-only
+activity plus a paginated, sortable table of runs for that station, with per-row actions and a select mode
+for batch run operations.
 
 #### Scenario: Table columns
 
@@ -342,6 +343,9 @@ batch operations.
   `GET /api/v1/runs` endpoint scoped to the station identified by the path parameter
 - **AND** it MUST pass through pagination, sorting, and state filter query parameters and return the upstream
   response including the `next_cursor` pagination token
+- **AND** the response MUST include a separate task-only collection for tasks whose
+  `latest_retry_index` is null or absent, preserving task ID, state, creation time, and failure summary when known
+- **AND** task-only collection failure MUST be best-effort and MUST NOT fail the run list
 
 ### Requirement: Gateway Configuration
 
@@ -545,7 +549,7 @@ caller-supplied interval, and a last-authoritative-refresh timestamp.
 
 - **GIVEN** the upstream station summary
 - **WHEN** it is returned
-- **THEN** it contains only non-empty visible occupants
+- **THEN** it contains only non-empty visible occupants, including accepted task-only queued occupants
 - **AND** empty slots, overflow badges, task-centric deduplication of occupants, and hidden-run suppression are presentation responsibilities of the
   console gateway and frontend
 - **AND** if the gateway needs an overflow count beyond what the summary includes, it MUST compute it from
@@ -557,15 +561,17 @@ caller-supplied interval, and a last-authoritative-refresh timestamp.
 - **WHEN** it requests the upstream station summary
 - **THEN** it MUST request an occupant slot cap larger than the visible slot count so multiple runs of one
   task cannot crowd out other tasks before console-side deduplication
-- **AND** the upstream summary itself remains run-derivable; task-centric occupancy is not an upstream
-  requirement
+- **AND** current accepted task-only and queued run occupants MUST be emitted ahead of completed history
+  when the upstream cap is applied
 
 #### Scenario: Enriching failed tasks with no run
 
-- **GIVEN** the upstream summary is run-derived and omits failed tasks that never created a run
+- **GIVEN** the upstream summary omits failed tasks that never created a run
 - **WHEN** the gateway prepares the dashboard
 - **THEN** it MAY supplement the failed-slot population from `GET /api/v1/tasks` or an equivalent
   authoritative task-list endpoint, keyed by `(task_id, retry_index)` or another stable console identity
+- **AND** accepted task-only occupancy comes from the upstream summary rather than a separate console-only
+  queue approximation
 
 #### Scenario: Visibility timeout alignment
 
@@ -576,10 +582,11 @@ caller-supplied interval, and a last-authoritative-refresh timestamp.
 
 #### Scenario: Pause semantics
 
-- **GIVEN** a paused station
-- **WHEN** new tasks are accepted
-- **THEN** pausing prevents dispatch of prepared `ready` runs for that station while accepted tasks may still
-  be admitted and prepared into queued ready runs, so operators can see queued work accumulate
+- **GIVEN** a paused station and accepted tasks destined for it
+- **WHEN** dispatcher admission runs
+- **THEN** those tasks remain accepted with no run and retain visible queued occupancy
+- **AND** unpausing makes them eligible for normal admission and preparation
+- **AND** pause does not cancel or suspend active runs
 
 #### Scenario: Upstream authorization
 
@@ -598,8 +605,11 @@ caller-supplied interval, and a last-authoritative-refresh timestamp.
   `last_refresh`
 - `GET /api/v1/stations/{station_id}/summary?since=...` MUST return the same summary object under the
   `station` field together with `since`
-- summary slot occupants MUST contain `kind` (one of `running`, `completed`, `queued`, `failed`),
-  `run_id` when applicable, `task_id`, `retry_index`, `state`, and `terminal_at` for terminal runs when known
+- summary slot occupants MUST contain `kind` (one of `running`, `completed`, `queued`, `failed`), `task_id`,
+  `state`, and `terminal_at` for terminal runs when known
+- run-backed occupants MUST contain `retry_index`, including an explicit zero for r0, and SHOULD
+  contain `run_id`; accepted task-only queued occupants MUST omit `run_id`, `retry_index`, and
+  `terminal_at`
 
 ### Requirement: Upstream Capability Testing
 
@@ -1284,3 +1294,91 @@ otherwise change station state.
 - **WHEN** the station context menu is opened
 - **THEN** cancel-all is not offered, and a direct API call is rejected like other mutating
   console endpoints
+
+### Requirement: Unprepared Task Dashboard Occupancy
+
+Dashboard station rows SHALL expose accepted tasks that have never had a run as queued task-only occupants instead of leaving them visible only in the scalar queue count. Task-only occupants MUST NOT be presented as synthetic runs.
+
+#### Scenario: Paused held task occupies a visible queued box
+- **GIVEN** a paused station with an accepted task that has no run
+- **WHEN** the operator views the dashboard station row
+- **THEN** one non-empty queued box represents that task
+- **AND** the box uses neutral pending styling and carries the task identity
+- **AND** it does not expose a run reference, retry index, or run-scoped cancel action
+
+#### Scenario: Current occupancy is not crowded out by completed history
+- **GIVEN** more completed occupants than the upstream summary slot cap
+- **AND** an accepted task-only queued occupant for the station
+- **WHEN** the summary and station row are built
+- **THEN** the queued task remains represented before older completed history is truncated
+
+#### Scenario: Real run supersedes task-only occupancy
+- **GIVEN** a task observed both as an accepted task-only occupant and as a run-backed occupant during a refresh
+- **WHEN** the console deduplicates the station row
+- **THEN** exactly one box is shown for the task
+- **AND** the box reflects the real run
+
+#### Scenario: Task-only box opens task without retry identity
+- **GIVEN** a queued task-only box
+- **WHEN** the operator activates it
+- **THEN** the task detail page opens without a retry segment
+- **AND** no `r0` or other fabricated run reference is displayed
+
+### Requirement: Unprepared Tasks In Station Activity
+
+The station activity view SHALL include tasks that have never had a run, including accepted tasks held at admission and tasks that failed before run creation. Run-backed pagination MUST remain unchanged, and task-only activity MUST NOT be represented as synthetic run rows.
+
+#### Scenario: Held accepted task appears while paused
+- **GIVEN** a paused station with an accepted task that has no run
+- **WHEN** the operator opens the station activity view
+- **THEN** the task appears in a queued task-only section with state `accepted`
+- **AND** its task link opens the task without a retry segment
+- **AND** the view indicates that admission has not created a run
+
+#### Scenario: Preparation failure appears with its reason
+- **GIVEN** a task that failed during input resolution before a run was created
+- **WHEN** the operator opens the station activity view for its destination station
+- **THEN** the task appears in a failed task-only section
+- **AND** the failure summary from the task record is visible
+- **AND** the task does not appear in the run table
+
+#### Scenario: Empty runs with task activity do not produce empty state
+- **GIVEN** a station with no runs on the current run page
+- **AND** one or more task-only accepted or failed records
+- **WHEN** the station activity view is rendered
+- **THEN** the task-only records remain visible
+- **AND** the view does not claim that there is no station activity
+
+#### Scenario: Run pagination remains independent
+- **GIVEN** task-only activity and multiple pages of run-backed activity
+- **WHEN** the operator changes run page, sort order, or page size
+- **THEN** task-only activity remains available from the station activity response
+- **AND** run cursor pagination continues to operate on runs only
+
+### Requirement: Task-Only Activity Actions
+
+Task-only boxes and station activity rows SHALL expose actions that are valid without a run and MUST suppress run-scoped operations until a real run exists.
+
+#### Scenario: Accepted task-only actions
+- **GIVEN** an accepted task-only box or station activity row
+- **WHEN** an operator opens its actions
+- **THEN** opening the task and deleting the task are available
+- **AND** retry, cancel, run logs, run files, and working-root actions are not offered
+
+#### Scenario: Failed task-only actions
+- **GIVEN** a failed task-only box or station activity row
+- **WHEN** an operator opens its actions
+- **THEN** opening the task, retrying the task, and deleting the task are available
+- **AND** cancel and all run-scoped navigation remain unavailable
+
+#### Scenario: Failed task-only hide uses task identity
+- **GIVEN** a failed task-only box on the dashboard
+- **WHEN** an operator hides it from view
+- **THEN** the console records a task-only acknowledgment without a run retry index
+- **AND** no run-scoped endpoint is called and upstream task history is unchanged
+
+#### Scenario: Task-only records are excluded from run batch selection
+- **GIVEN** the station activity page is in select mode
+- **WHEN** the operator selects all or deletes/cancels selected runs
+- **THEN** only run-backed rows are selected or targeted
+- **AND** no request is sent to an endpoint using a fabricated run identity

@@ -40,6 +40,7 @@ func (g *Gateway) Router(webapp fs.FS) http.Handler {
 	api.HandleFunc("DELETE /api/console/instances/{instance_id}/tasks/{task_id}", g.handleDeleteTask)
 	api.HandleFunc("DELETE /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}", g.handleDeleteRun)
 	api.HandleFunc("POST /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/hide", g.handleHideRun)
+	api.HandleFunc("POST /api/console/instances/{instance_id}/tasks/{task_id}/hide", g.handleHideTaskOnly)
 	api.HandleFunc("POST /api/console/instances/{instance_id}/tasks/{task_id}/retry", g.handleRetryTask)
 	api.HandleFunc("GET /api/console/instances/{instance_id}/tasks/{task_id}", g.handleGetTask)
 	api.HandleFunc("GET /api/console/instances/{instance_id}/tasks/{task_id}/runs", g.handleTaskRuns)
