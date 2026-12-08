@@ -42,7 +42,8 @@ export interface DashboardSlot {
   kind: SlotKind;
   run_id?: string;
   task_id?: string;
-  retry_index: number;
+  /** Present for run-backed slots (including r0); absent for task-only slots. */
+  retry_index?: number;
   state?: string;
   terminal_at?: string;
 }
@@ -147,12 +148,23 @@ export interface StationRun {
   elapsed_time?: string;
 }
 
+export interface TaskOnlyActivity {
+  task_id: string;
+  state: "accepted" | "failed" | string;
+  created_at?: string;
+  start?: string;
+  end?: string;
+  failure_summary?: string;
+}
+
 export interface StationRunsResponse {
   items: StationRun[] | null;
   page_size: number;
   next_cursor?: string;
   ordering: string;
   filters: Record<string, string>;
+  /** Tasks which have never had a run; always separate from run items. */
+  task_only?: TaskOnlyActivity[] | null;
   paused?: boolean;
 }
 

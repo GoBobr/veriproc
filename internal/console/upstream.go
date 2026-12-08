@@ -206,13 +206,60 @@ func (c *HTTPUpstreamClient) Stations(ctx context.Context) ([]StationListItem, e
 }
 
 // SummarySlot is one occupant in an upstream station summary.
+//
+// RetryIndex is an int for compatibility with the existing console-side model;
+// its JSON presence is handled separately by TaskOnly. Run-backed slots,
+// including r0, always serialize retry_index. A task-only slot has TaskOnly
+// set and omits both run_id and retry_index on the wire.
 type SummarySlot struct {
 	Kind       string     `json:"kind"`
 	RunID      string     `json:"run_id,omitempty"`
 	TaskID     string     `json:"task_id"`
-	RetryIndex int        `json:"retry_index"`
+	RetryIndex int        `json:"-"`
 	State      string     `json:"state"`
 	TerminalAt *time.Time `json:"terminal_at,omitempty"`
+	TaskOnly   bool       `json:"-"`
+}
+
+// MarshalJSON preserves explicit retry_index=0 for real runs while omitting
+// retry identity for task-only occupants.
+func (s SummarySlot) MarshalJSON() ([]byte, error) {
+	type Alias SummarySlot
+	if s.TaskOnly {
+		return json.Marshal(struct {
+			*Alias
+			RetryIndex *int `json:"retry_index,omitempty"`
+		}{Alias: (*Alias)(&s)})
+	}
+	return json.Marshal(struct {
+		*Alias
+		RetryIndex int `json:"retry_index"`
+	}{
+		Alias:      (*Alias)(&s),
+		RetryIndex: s.RetryIndex,
+	})
+}
+
+// UnmarshalJSON records whether the upstream supplied real run identity. A
+// run_id is accepted for compatibility with older upstreams whose r0 omitted
+// retry_index; current upstreams always supply both.
+func (s *SummarySlot) UnmarshalJSON(data []byte) error {
+	type Alias SummarySlot
+	decoded := struct {
+		*Alias
+		RetryIndex *int `json:"retry_index"`
+	}{Alias: (*Alias)(s)}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.RetryIndex != nil {
+		s.RetryIndex = *decoded.RetryIndex
+		s.TaskOnly = false
+	} else {
+		s.RetryIndex = 0
+		s.TaskOnly = s.RunID == ""
+	}
+	return nil
 }
 
 // SummaryCounts is the success/failure pair returned by the upstream summary.
@@ -319,19 +366,32 @@ func (c *HTTPUpstreamClient) ListTasks(ctx context.Context, query url.Values) ([
 	return resp.Items, nil
 }
 
+// TaskOnlyActivity is a task that has never had a run. It is kept separate
+// from run items so task-only records cannot be mistaken for synthetic runs.
+type TaskOnlyActivity struct {
+	TaskID         string `json:"task_id"`
+	State          string `json:"state"`
+	CreatedAt      string `json:"created_at,omitempty"`
+	Start          string `json:"start,omitempty"`
+	End            string `json:"end,omitempty"`
+	FailureSummary string `json:"failure_summary,omitempty"`
+}
+
 // RunsListResponse mirrors the upstream GET /api/v1/runs response shape.
 // It includes pagination metadata (next_cursor) so the console gateway can
-// pass it through to the frontend.
+// pass it through to the frontend. Station-scoped responses additionally
+// carry task-only activity plus the station's paused state.
 type RunsListResponse struct {
-	Items      []map[string]any  `json:"items"`
-	PageSize   int               `json:"page_size"`
-	NextCursor string            `json:"next_cursor,omitempty"`
-	Ordering   string            `json:"ordering"`
-	Filters    map[string]string `json:"filters"`
+	Items      []map[string]any   `json:"items"`
+	PageSize   int                `json:"page_size"`
+	NextCursor string             `json:"next_cursor,omitempty"`
+	Ordering   string             `json:"ordering"`
+	Filters    map[string]string  `json:"filters"`
+	TaskOnly   []TaskOnlyActivity `json:"task_only"`
 	// Paused carries the station's paused state for station-scoped run
 	// lists. It is a pointer so non-station callers (cancel-all sweeps,
 	// deletes) omit it instead of reporting a misleading false.
-	Paused     *bool             `json:"paused,omitempty"`
+	Paused *bool `json:"paused,omitempty"`
 }
 
 func (c *HTTPUpstreamClient) ListRuns(ctx context.Context, query url.Values) (RunsListResponse, error) {

@@ -3,6 +3,7 @@ package stations_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -44,8 +45,8 @@ func insertCompletedRun(t *testing.T, st *store.Store, taskID string, terminal t
 		TaskID: taskID, SchemaVersion: "veriproc.task/v1",
 		DestinationStationID: "SCE-1",
 		WindowStart:          terminal.Add(-time.Hour), WindowEnd: terminal,
-		State:                "complete",
-		LatestRetryIndex:     sql.NullInt64{Int64: 0, Valid: true},
+		State:            "complete",
+		LatestRetryIndex: sql.NullInt64{Int64: 0, Valid: true},
 	}); err != nil {
 		t.Fatalf("insert task: %v", err)
 	}
@@ -53,8 +54,8 @@ func insertCompletedRun(t *testing.T, st *store.Store, taskID string, terminal t
 		RunID: "run-" + taskID, TaskID: taskID, RetryIndex: 0,
 		StationRevisionID: revisionID("SCE-1", "sha256:sce1"),
 		WorkingRoot:       "/tmp/wr-" + taskID, State: "complete",
-		CreatedAt:         terminal.Add(-2 * time.Hour),
-		TerminalAt:        sql.NullTime{Time: terminal, Valid: true},
+		CreatedAt:  terminal.Add(-2 * time.Hour),
+		TerminalAt: sql.NullTime{Time: terminal, Valid: true},
 	}); err != nil {
 		t.Fatalf("insert run: %v", err)
 	}
@@ -134,5 +135,114 @@ func TestService_SummaryCompletedOutsideWindowNotCounted(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("completed slot for oldtask missing from summary slots: %+v", station.Slots)
+	}
+}
+
+func insertAcceptedNoRunTask(t *testing.T, st *store.Store, taskID string, windowEnd time.Time) {
+	t.Helper()
+	if err := st.Tasks().Insert(context.Background(), &store.TaskRecord{
+		TaskID:               taskID,
+		SchemaVersion:        "veriproc.task/v1",
+		DestinationStationID: "SCE-1",
+		WindowStart:          windowEnd.Add(-time.Hour),
+		WindowEnd:            windowEnd,
+		State:                "accepted",
+	}); err != nil {
+		t.Fatalf("insert accepted task: %v", err)
+	}
+}
+
+// An accepted task which has never created a run must be visible as a
+// task-only queued occupant, not only in the scalar queue count.
+func TestService_SummaryAcceptedNoRunIsTaskOnlyQueuedSlot(t *testing.T) {
+	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
+	st, svc := newSummaryTestStore(t, now)
+	insertAcceptedNoRunTask(t, st, "held-task", now)
+
+	items, err := svc.Summary(context.Background(), now.Add(-time.Hour), 12)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	station := items[0]
+	if station.QueuedCount != 1 {
+		t.Fatalf("queued_count = %d, want 1", station.QueuedCount)
+	}
+	if len(station.Slots) != 1 {
+		t.Fatalf("slots = %+v, want exactly one task-only slot", station.Slots)
+	}
+	slot := station.Slots[0]
+	if slot.Kind != "queued" || slot.State != "accepted" || slot.TaskID != "held-task" {
+		t.Fatalf("slot = %+v, want queued accepted held-task", slot)
+	}
+	if slot.RunID != "" || slot.RetryIndex != nil || slot.TerminalAt != nil {
+		t.Fatalf("task-only slot leaked run identity: %+v", slot)
+	}
+}
+
+// TestService_SummarySlotRetryIndexWirePresence verifies that run identity is
+// based on JSON field presence, not Go's zero value: a real r0 must carry
+// retry_index=0 while a task-only occupant omits it.
+func TestService_SummarySlotRetryIndexWirePresence(t *testing.T) {
+	zero := 0
+	runJSON, err := json.Marshal(stations.Slot{
+		Kind: "queued", RunID: "run-r0", TaskID: "task-r0",
+		RetryIndex: &zero, State: "ready",
+	})
+	if err != nil {
+		t.Fatalf("marshal run slot: %v", err)
+	}
+	var runWire map[string]any
+	if err := json.Unmarshal(runJSON, &runWire); err != nil {
+		t.Fatalf("decode run slot: %v", err)
+	}
+	if got, present := runWire["retry_index"]; !present || got != float64(0) {
+		t.Fatalf("run-backed r0 retry_index = %#v (present=%v), want 0", got, present)
+	}
+
+	taskJSON, err := json.Marshal(stations.Slot{
+		Kind: "queued", TaskID: "held", State: "accepted",
+	})
+	if err != nil {
+		t.Fatalf("marshal task-only slot: %v", err)
+	}
+	var taskWire map[string]any
+	if err := json.Unmarshal(taskJSON, &taskWire); err != nil {
+		t.Fatalf("decode task-only slot: %v", err)
+	}
+	if _, present := taskWire["retry_index"]; present {
+		t.Fatalf("task-only slot must omit retry_index: %s", taskJSON)
+	}
+	if _, present := taskWire["run_id"]; present {
+		t.Fatalf("task-only slot must omit run_id: %s", taskJSON)
+	}
+}
+
+// Current held work must survive upstream slot-cap truncation even when
+// several completed runs sort before it lexicographically.
+func TestService_SummaryHeldTaskPrecedesCompletedUnderCap(t *testing.T) {
+	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
+	since := now.Add(-7 * 24 * time.Hour)
+	st, svc := newSummaryTestStore(t, now)
+	insertCompletedRun(t, st, "a-complete", now.Add(-time.Hour))
+	insertCompletedRun(t, st, "b-complete", now.Add(-2*time.Hour))
+	insertCompletedRun(t, st, "c-complete", now.Add(-3*time.Hour))
+	insertAcceptedNoRunTask(t, st, "z-held", now)
+
+	items, err := svc.Summary(context.Background(), since, 2)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	station := items[0]
+	if station.QueuedCount != 1 {
+		t.Fatalf("queued_count = %d, want 1", station.QueuedCount)
+	}
+	if len(station.Slots) != 2 {
+		t.Fatalf("slots = %+v, want 2 at cap", station.Slots)
+	}
+	if station.Slots[0].TaskID != "z-held" || station.Slots[0].Kind != "queued" {
+		t.Fatalf("first slot = %+v, want held task before completed history", station.Slots[0])
+	}
+	if station.Slots[1].Kind != "completed" {
+		t.Fatalf("second slot = %+v, want completed history after held work", station.Slots[1])
 	}
 }

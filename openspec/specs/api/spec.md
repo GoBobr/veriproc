@@ -463,26 +463,61 @@ The API SHOULD expose station status and pause control for operator tooling (req
 - **THEN** running and queued counts, success and failure counters, non-empty slot occupants, and an authoritative refresh timestamp are returned
 
 #### Scenario: Slot Occupant Identity
-- **GIVEN** slot occupants in a station summary
-- **WHEN** a client identifies a run
+- **GIVEN** a run-backed slot occupant in a station summary
+- **WHEN** a client identifies its run
 - **THEN** it uses `task_id` and `retry_index`, not the internal `run_id`
+
+#### Scenario: Accepted Task Without Run Occupies Queue
+- **GIVEN** an accepted task for a station that has never had a run
+- **WHEN** the station summary is requested
+- **THEN** the task contributes one queued occupant with `kind=queued`, `task_id`, and `state=accepted`
+- **AND** the occupant has no `run_id` or `retry_index`
+- **AND** the task contributes to `queued_count` exactly once
 
 **Additional normative rules for this requirement:**
 
 The reference implementation exposes `GET /api/v1/stations`, `GET /api/v1/stations/summary?since=...`, `GET /api/v1/stations/{station_id}/summary?since=...`, `POST /api/v1/stations/{station_id}/pause`, `POST /api/v1/stations/{station_id}/unpause`, and `GET /api/v1/tasks/{task_id}/runs`.
 Station list responses MUST include station identity, display name when known, and paused state.
 Station summary responses MUST include station identity, paused state, running and queued counts, success and failure counters for the caller-supplied interval, visible non-empty slot occupants, and an authoritative refresh timestamp.
-Slot occupants MUST include stable task-scoped run identity through `task_id` and `retry_index`; implementations MAY additionally include an internal `run_id` for compatibility, but clients MUST NOT treat it as the conceptual run identity.
+Run-backed slot occupants MUST include stable task-scoped run identity through `task_id` and `retry_index`, including an explicit zero for r0; implementations MAY additionally include an internal `run_id` for compatibility, but clients MUST NOT treat it as the conceptual run identity.
+Task-only queued occupants MUST include `kind=queued`, `task_id`, and `state=accepted`, and MUST omit `run_id`, `retry_index`, and `terminal_at`. Clients MUST use task-scoped endpoints for these occupants and MUST NOT construct a run reference from them.
+`queued_count` MUST count accepted tasks without a run plus runs in the queued or dispatching states represented by the implementation, without double-counting a task represented in both populations.
+Success and failure counters MUST retain their documented execution/run-based semantics; task-only admission failures do not silently increment them.
 
 ### Requirement: Station Pause And Unpause
 
 Pause and unpause operations MUST validate that the station exists, persist the new paused state, and return the resulting station status.
-A paused station MUST NOT dispatch ready runs for that station; the backend MAY continue to admit accepted tasks and prepare ready runs while paused so queued work remains visible.
+A paused station MUST NOT begin preparing accepted tasks that have no run and MUST NOT dispatch ready runs. Tasks held at admission MUST remain accepted, retain queued visibility, and become eligible for preparation when the station is unpaused without requiring resubmission. Pause MUST NOT cancel or suspend active runs.
 
 #### Scenario: Pause Persists And Blocks Dispatch
 - **GIVEN** a station with ready runs
 - **WHEN** pause is called and persisted
-- **THEN** ready runs for that station are not dispatched, while the backend may still admit tasks and prepare runs
+- **THEN** ready runs for that station are not dispatched
+
+#### Scenario: Pause Holds Accepted Tasks Before Preparation
+- **GIVEN** a paused station and an accepted task for that station with no run
+- **WHEN** dispatcher admission runs
+- **THEN** the task remains accepted with no run and no working root
+- **AND** the task is not failed due to input resolution or preparation
+- **AND** the task remains visible as queued station work
+
+#### Scenario: Downstream Work Is Held On Paused Destination
+- **GIVEN** a paused destination station and an upstream run that routes work to it
+- **WHEN** downstream task creation occurs
+- **THEN** the downstream task and its provenance are recorded
+- **AND** the downstream task remains accepted with no run until the destination is unpaused
+
+#### Scenario: Unpause Releases Held Tasks
+- **GIVEN** a paused station with accepted tasks held before preparation
+- **WHEN** unpause is called and dispatcher admission runs
+- **THEN** the held tasks become eligible for normal preparation and dispatch
+- **AND** clients do not need to resubmit them
+
+#### Scenario: Pause Does Not Stop Active Execution
+- **GIVEN** dispatched or running runs for a station
+- **WHEN** pause is called and persisted
+- **THEN** those runs are not cancelled or suspended as a result of the pause
+- **AND** polling and finalization continue normally
 
 #### Scenario: Reader Cannot Pause
 - **GIVEN** API authentication enabled and a reader-scoped credential

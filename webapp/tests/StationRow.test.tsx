@@ -14,9 +14,9 @@ function row(): DashboardStationRow {
     counts: { success: 4, failure: 1 },
     overflow: 2,
     slots: [
-      { kind: "running", task_id: "t-1", retry_index: 0 },
-      { kind: "completed", task_id: "t-2", retry_index: 0 },
-      { kind: "failed", task_id: "t-3", retry_index: 1 },
+      { kind: "running", run_id: "run-t1-r0", task_id: "t-1", retry_index: 0 },
+      { kind: "completed", run_id: "run-t2-r0", task_id: "t-2", retry_index: 0 },
+      { kind: "failed", run_id: "run-t3-r1", task_id: "t-3", retry_index: 1 },
       { kind: "empty", retry_index: 0 },
     ],
   };
@@ -87,7 +87,7 @@ describe("StationRow", () => {
     });
   });
 
-  it("cancel-all is absent for viewers and without non-terminal work", () => {
+  it("cancel-all is absent for viewers, idle stations, and accepted no-run work", () => {
     const { unmount } = render(wrap("viewer", <StationRow instanceID="inst" row={row()} onChanged={() => {}} />));
     fireEvent.contextMenu(screen.getByText("Station A"));
     expect(screen.queryByText("Cancel all running")).not.toBeInTheDocument();
@@ -99,9 +99,109 @@ describe("StationRow", () => {
       queued_count: 0,
       slots: [{ kind: "completed", task_id: "t-2", retry_index: 0 }],
     };
-    render(wrap("operator", <StationRow instanceID="inst" row={idle} onChanged={() => {}} />));
+    const idleRender = render(wrap("operator", <StationRow instanceID="inst" row={idle} onChanged={() => {}} />));
     fireEvent.contextMenu(screen.getByText("Station A"));
     expect(screen.queryByText("Cancel all running")).not.toBeInTheDocument();
+    idleRender.unmount();
+
+    const heldOnly: DashboardStationRow = {
+      ...row(),
+      running_count: 0,
+      queued_count: 1,
+      slots: [{ kind: "queued", task_id: "held", state: "accepted" }],
+    };
+    render(wrap("operator", <StationRow instanceID="inst" row={heldOnly} onChanged={() => {}} />));
+    fireEvent.contextMenu(screen.getByText("Station A"));
+    expect(screen.queryByText("Cancel all running")).not.toBeInTheDocument();
+  });
+
+  it("accepted task-only queued box has no run action and opens task without a retry", async () => {
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    const held: DashboardStationRow = {
+      ...row(),
+      paused: true,
+      running_count: 0,
+      queued_count: 1,
+      slots: [
+        { kind: "queued", task_id: "held-task", state: "accepted" },
+      ],
+    };
+    render(wrap("operator", <StationRow instanceID="inst" row={held} onChanged={() => {}} />));
+    const slot = document.querySelector('.slot[data-task="held-task"]') as HTMLButtonElement;
+    expect(slot).toBeTruthy();
+    expect(slot.dataset.taskOnly).toBe("true");
+    expect(slot.title).toContain("no run yet");
+    expect(slot.title).not.toContain("r0");
+
+    fireEvent.contextMenu(slot);
+    expect(screen.getByText("Delete task…")).toBeInTheDocument();
+    expect(screen.getByText("Open task page")).toBeInTheDocument();
+    expect(screen.queryByText("Cancel run")).not.toBeInTheDocument();
+    expect(screen.queryByText("Retry task")).not.toBeInTheDocument();
+    expect(screen.queryByText("Hide from view")).not.toBeInTheDocument();
+
+    fireEvent.click(slot);
+    expect(open).toHaveBeenCalledWith("#/instances/inst/tasks/held-task", "_blank");
+    expect(String(open.mock.calls[0][0])).not.toContain("/runs/0");
+  });
+
+  it("failed runless task box has retry but no cancel or fabricated run link", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = vi.fn((input: RequestInfo) => {
+      calls.push(String(input));
+      return Promise.resolve(
+        new Response(JSON.stringify({ hidden: true, task_id: "failed-no-run", task_only: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    }) as unknown as typeof fetch;
+    const failed: DashboardStationRow = {
+      ...row(),
+      slots: [
+        { kind: "failed", task_id: "failed-no-run", state: "failed" },
+      ],
+    };
+    render(wrap("operator", <StationRow instanceID="inst" row={failed} onChanged={() => {}} />));
+    const slot = document.querySelector('.slot[data-task="failed-no-run"]') as HTMLButtonElement;
+    expect(slot.dataset.taskOnly).toBe("true");
+    expect(slot.title).toContain("no run yet");
+    fireEvent.contextMenu(slot);
+    expect(screen.getByText("Retry task")).toBeInTheDocument();
+    expect(screen.getByText("Delete task…")).toBeInTheDocument();
+    expect(screen.queryByText("Cancel run")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("Hide from view"));
+    await waitFor(() =>
+      expect(calls.some((url) => url.includes("/tasks/failed-no-run/hide?station_id=st-a"))).toBe(true)
+    );
+    expect(calls.some((url) => url.includes("/runs/0/"))).toBe(false);
+
+    fireEvent.contextMenu(slot);
+    fireEvent.click(screen.getByText("Open task page"));
+    expect(location.hash).toBe("#/instances/inst/tasks/failed-no-run");
+  });
+
+  it("a real r0 without run_id remains run-backed and keeps run actions", () => {
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    const real: DashboardStationRow = {
+      ...row(),
+      running_count: 0,
+      queued_count: 1,
+      slots: [
+        { kind: "queued", task_id: "r0-no-internal-id", retry_index: 0, state: "ready" },
+      ],
+    };
+    render(wrap("operator", <StationRow instanceID="inst" row={real} onChanged={() => {}} />));
+    const slot = document.querySelector('.slot[data-task="r0-no-internal-id"]') as HTMLButtonElement;
+    expect(slot.dataset.taskOnly).toBeUndefined();
+    expect(slot.title).toContain("r0");
+    fireEvent.contextMenu(screen.getByText("Station A"));
+    expect(screen.getByText("Cancel all running")).toBeInTheDocument();
+    fireEvent.contextMenu(slot);
+    expect(screen.getByText("Cancel run")).toBeInTheDocument();
+    fireEvent.click(slot);
+    expect(open).toHaveBeenCalledWith("#/instances/inst/tasks/r0-no-internal-id/runs/0", "_blank");
   });
 
   it("slot menu offers Delete task… on running and terminal slots, opening the dialog", async () => {

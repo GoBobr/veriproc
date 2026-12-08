@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/preact";
 import { StationPage } from "../src/pages/StationPage";
 import { AuthProvider } from "../src/state/auth";
-import type { StationRun } from "../src/api/types";
+import type { StationRun, TaskOnlyActivity } from "../src/api/types";
 
 const runs: StationRun[] = [
   {
@@ -32,7 +32,29 @@ const deleteReport = (dryRun: boolean) => ({
   filesystem_errors: [],
 });
 
-function mockAPI() {
+const taskOnly: TaskOnlyActivity[] = [
+  {
+    task_id: "held-1",
+    state: "accepted",
+    created_at: "2026-10-22T09:00:00Z",
+    start: "2026-10-22T08:00:00Z",
+    end: "2026-10-22T08:03:00Z",
+  },
+  {
+    task_id: "failed-no-run",
+    state: "failed",
+    created_at: "2026-10-22T09:05:00Z",
+    failure_summary: "mandatory input SCE_2__CSM______ is missing",
+  },
+];
+
+function mockAPI(opts?: {
+  runs?: StationRun[];
+  taskOnly?: TaskOnlyActivity[];
+  paused?: boolean;
+  nextCursor?: string;
+  secondPageRuns?: StationRun[];
+}) {
   const calls: { method: string; url: string; body?: unknown }[] = [];
   const handler = (input: RequestInfo, init?: RequestInit): Response => {
     const url = String(input);
@@ -42,8 +64,20 @@ function mockAPI() {
       url,
       body: init?.body ? JSON.parse(String(init.body)) : undefined,
     });
-    if (url.includes("/stations/scecli/runs"))
-      return json({ items: runs, page_size: 50, ordering: "", filters: {} });
+    if (url.includes("/stations/scecli/runs")) {
+      const secondPage = url.includes("cursor=page-2");
+      return json({
+        items: secondPage ? opts?.secondPageRuns ?? [] : opts?.runs ?? runs,
+        page_size: 50,
+        ordering: "",
+        filters: {},
+        next_cursor: secondPage ? "" : opts?.nextCursor ?? "",
+        task_only: opts?.taskOnly ?? [],
+        paused: opts?.paused ?? false,
+      });
+    }
+    if (url.includes("/tasks/held-1/retry") || url.includes("/tasks/failed-no-run/retry"))
+      return json({ task_id: "retried", state: "accepted" });
     if (url.includes("/cancel")) return json({ state: "cancelled", accepted: true });
     if (method === "DELETE" && url.includes("?dry_run=true")) return json(deleteReport(true));
     if (method === "DELETE") return json(deleteReport(false));
@@ -113,6 +147,93 @@ describe("StationPage row actions", () => {
     renderPage("viewer");
     await screen.findByText("t-1/r0");
     expect(document.querySelectorAll(".row-delete").length).toBe(0);
+  });
+});
+
+describe("StationPage task-only activity", () => {
+  it("shows held accepted and runless failed tasks above the run table", async () => {
+    mockAPI({ runs: [], taskOnly, paused: true });
+    renderPage("operator");
+
+    await screen.findByText("held-1");
+    expect(screen.getByText("Queued — no run yet")).toBeInTheDocument();
+    expect(screen.getByText("Failed before run creation")).toBeInTheDocument();
+    expect(screen.getByText("failed-no-run")).toBeInTheDocument();
+    expect(screen.getByText(/mandatory input SCE_2__CSM______ is missing/)).toBeInTheDocument();
+    expect(screen.getByText(/Station paused — accepted task is held/)).toBeInTheDocument();
+    expect(screen.getByText("No runs on this page; task activity is shown above.")).toBeInTheDocument();
+    expect(screen.queryByText("No runs or pending tasks found for this station.")).not.toBeInTheDocument();
+
+    // No run-scoped action should be rendered for task-only records.
+    expect(document.querySelector("[data-testid=task-only-queued] .row-cancel")).toBeNull();
+    expect(document.querySelector("[data-testid=task-only-failed] .row-cancel")).toBeNull();
+    expect(screen.getAllByTitle("open task without a run").length).toBeGreaterThan(0);
+    const heldLink = screen.getByText("held-1").closest("a")!;
+    expect(heldLink.getAttribute("href")).toBe("#/instances/eucent/tasks/held-1");
+    expect(heldLink.getAttribute("href")).not.toContain("/runs/");
+  });
+
+  it("failed task-only retry uses the task endpoint and refreshes", async () => {
+    const { calls } = mockAPI({ runs: [], taskOnly: [taskOnly[1]] });
+    renderPage("operator");
+
+    const retry = await screen.findByTitle("retry this task");
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) => c.method === "POST" && c.url.endsWith("/tasks/failed-no-run/retry")
+        )
+      ).toBe(true)
+    );
+    expect(calls.some((c) => c.url.includes("/runs/0/"))).toBe(false);
+  });
+
+  it("task-only delete uses task dry-run without a run path", async () => {
+    const { calls } = mockAPI({ runs: [], taskOnly });
+    renderPage("operator");
+
+    const del = (await screen.findAllByTitle("delete this task"))[0];
+    fireEvent.click(del);
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) => c.method === "DELETE" && c.url.endsWith("/tasks/held-1?dry_run=true")
+        )
+      ).toBe(true)
+    );
+    expect(calls.some((c) => c.url.includes("/tasks/held-1/runs/"))).toBe(false);
+  });
+
+  it("task-only rows stay outside run select-all and batch operations", async () => {
+    mockAPI({ runs, taskOnly });
+    renderPage("operator");
+
+    await screen.findByText("held-1");
+    fireEvent.click(screen.getByText("Select"));
+    fireEvent.click(screen.getByLabelText("select all runs on this page"));
+    expect(screen.getByText(/delete selected/).textContent).toContain(`(${runs.length})`);
+    expect(document.querySelectorAll("[data-testid^=task-only-] input[type=checkbox]").length).toBe(0);
+  });
+
+  it("keeps task-only sections visible on a later run page", async () => {
+    const { calls } = mockAPI({
+      runs: [runs[0]],
+      secondPageRuns: [runs[1]],
+      taskOnly,
+      nextCursor: "page-2",
+    });
+    renderPage("operator");
+
+    await screen.findByText("held-1");
+    fireEvent.click(screen.getByText("Next →"));
+    await waitFor(() =>
+      expect(calls.some((c) => c.url.includes("cursor=page-2"))).toBe(true)
+    );
+    await screen.findByText("t-2/r0");
+    expect(screen.getByText("held-1")).toBeInTheDocument();
+    expect(screen.getByText("failed-no-run")).toBeInTheDocument();
+    expect(screen.queryByText("t-1/r0")).not.toBeInTheDocument();
   });
 });
 

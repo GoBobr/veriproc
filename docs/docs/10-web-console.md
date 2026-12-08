@@ -208,15 +208,23 @@ counters), and operator-acknowledged (hidden) completed runs remain hidden.
 
 **Slot semantics.** Since v0.7.0 the dashboard is **task-centric**: each coloured box
 represents a *task*, showing the status of its **latest run** (highest `retry_index`;
-ties resolved to the newest run, a real run over a run-less failed task). A retried task
-therefore occupies one box, not one per attempt. The gateway de-duplicates the upstream
-slot occupants and requests a raised occupant cap (at least 100) so the latest run per
-task is visible even on busy stations.
+ties resolved to the newest run, a real run over a run-less task, and a run-less failure
+over a stale accepted observation). A retried task therefore occupies one box, not one
+per attempt. The gateway de-duplicates the upstream slot occupants and requests a raised
+occupant cap (at least 100) so the latest run per task is visible even on busy stations.
+Accepted tasks that have no run yet (for example because their station is paused) occupy
+a neutral queued box directly from the upstream summary. Run-backed slots carry an
+explicit `retry_index` (including `0` for r0) and may omit the internal `run_id`;
+task-only slots omit both identities. Current running, queued/accepted, and failed
+occupants are ordered before completed history so expired-visibility cleanup cannot
+crowd held work or actionable failures out of the visible slots.
 
 **Dashboard row actions (operators).** Right-clicking a **station label** opens the
-station menu, which additionally offers **Cancel all running** whenever the station has
-non-terminal work (`running` + `queued` > 0). It calls the cancel-all endpoint below and
-does **not** touch the pause state:
+station menu, which additionally offers **Cancel all running** when the station has
+real non-terminal runs (`running` or queued run occupants). Accepted no-run
+occupancy still increases `queued_count`, but does not offer a cancel-all action
+because there is no run to cancel. The action calls the cancel-all endpoint below
+and does **not** touch the pause state:
 
 ```
 POST /api/console/instances/{instance_id}/stations/{station_id}/cancel-all
@@ -231,6 +239,13 @@ as an upstream `409` — are reported as *skipped*, not failures. One audit entr
 
 Right-clicking a **task box** additionally offers **Delete task…** for every non-empty
 box regardless of run state. It opens the delete confirmation dialog (see §10.7).
+A failed box without a run uses **Hide from view** through the task-only
+acknowledgment endpoint, which uses console-local identity and never fabricates
+a run retry index:
+
+```
+POST /api/console/instances/{instance_id}/tasks/{task_id}/hide?station_id=...
+```
 
 ### Delete endpoints
 
@@ -267,7 +282,14 @@ Returns a paginated list of runs for the specified station, proxied from the ups
 | `sort` | Sort column: `run_id` (default), `created_at`, or `task_id`. |
 | `order` | Sort direction: `ASC` or `DESC` (default: `DESC`). |
 
-The response includes `items`, `page_size`, `next_cursor`, `ordering`, and `filters`.
+The response includes `items`, `page_size`, `next_cursor`, `ordering`, `filters`, and
+`task_only`. `task_only` is a separate bounded collection of tasks whose upstream
+`latest_retry_index` is null or absent, with `task_id`, `state`, `created_at`,
+`start`, `end`, and `failure_summary` when known. It covers accepted tasks held at
+admission and tasks that failed before run creation. Task-only enrichment is
+best-effort: failure to list tasks does not fail the run page. Run cursor,
+sorting, state filtering, and batch operations continue to apply only to real
+run items.
 
 ### Station config endpoint
 
@@ -282,8 +304,24 @@ consumes it.
 ## 10.6 Station Activity View
 
 Clicking a station label on the dashboard opens a **station activity page** in a new
-browser tab. The page displays a scrollable, sortable, paginated table of all runs for
-that station.
+browser tab. The page displays task-only activity (when present) followed by a
+scrollable, sortable, paginated table of all runs for that station.
+
+### Task-only activity
+
+Tasks that never created a run appear above the run table:
+
+- **Queued — no run yet** lists accepted tasks. This includes tasks held because
+  the station is paused. The row explains the stopped admission state and links
+  to the task without a synthetic `/runs/0` reference.
+- **Failed before run creation** lists tasks whose preparation failed, including
+  the task's `failure_summary`, so missing mandatory inputs are visible even
+  though no run or working root exists.
+
+Task-only rows are not part of run sorting, cursor pagination, select-all, batch
+cancel, or batch delete. Operators can open/delete accepted rows and open, retry,
+or delete failed rows. Viewers can open either kind. A task-only queued row cannot
+be cancelled because there is no run to cancel.
 
 ### Table columns
 

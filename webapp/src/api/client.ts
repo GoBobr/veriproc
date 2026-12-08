@@ -185,6 +185,15 @@ export class ConsoleClient {
       {}
     );
 
+  // Hide a failed task that has no run. The gateway uses a console-local
+  // task-only acknowledgment key; no run endpoint is called.
+  hideTaskOnly = (instanceID: string, taskID: string, stationID: string) =>
+    this.send<Record<string, unknown>>(
+      "POST",
+      `/api/console/instances/${enc(instanceID)}/tasks/${enc(taskID)}/hide?station_id=${enc(stationID)}`,
+      {}
+    );
+
   retryTask = (instanceID: string, taskID: string) =>
     this.send<Record<string, unknown>>(
       "POST",

@@ -82,8 +82,8 @@ func TestGateway_DashboardRequestsOversizedSlotCap(t *testing.T) {
 			if s.Kind != SlotRunning {
 				t.Errorf("task %s box kind = %s, want running (latest run)", s.TaskID, s.Kind)
 			}
-			if s.RetryIndex != 2 {
-				t.Errorf("task %s box retry_index = %d, want 2 (latest run)", s.TaskID, s.RetryIndex)
+			if s.RetryIndex == nil || *s.RetryIndex != 2 {
+				t.Errorf("task %s box retry_index = %v, want 2 (latest run)", s.TaskID, s.RetryIndex)
 			}
 		}
 	}

@@ -166,17 +166,34 @@ func TestAPI_Stations_ListAndSummary(t *testing.T) {
 		t.Fatalf("expected at least one summary slot")
 	}
 	seenCompletedTask := false
+	seenQueuedTask := false
 	for _, raw := range slots {
 		slot := raw.(map[string]any)
 		if slot["task_id"] == completedTaskID {
 			seenCompletedTask = true
+			// Real r0 slots still carry their run identity on the wire.
+			if got, present := slot["retry_index"]; !present || got != float64(0) {
+				t.Fatalf("run-backed r0 retry_index = %#v (present=%v), want 0", got, present)
+			}
+			if slot["run_id"] == nil {
+				t.Fatalf("run-backed slot missing run_id: %v", slot)
+			}
 		}
-		if slot["task_id"] == queuedTaskID && slot["retry_index"] == nil {
-			t.Fatalf("queued task slot missing retry identity: %v", slot)
+		if slot["task_id"] == queuedTaskID {
+			seenQueuedTask = true
+			if slot["kind"] != "queued" || slot["state"] != "accepted" {
+				t.Fatalf("queued task slot = %v, want queued/accepted task-only occupancy", slot)
+			}
+			if slot["run_id"] != nil || slot["retry_index"] != nil {
+				t.Fatalf("task-only slot must not have run identity: %v", slot)
+			}
 		}
 	}
 	if !seenCompletedTask {
 		t.Fatalf("completed task %s not present in slots: %v", completedTaskID, slots)
+	}
+	if !seenQueuedTask {
+		t.Fatalf("queued task %s not present in slots: %v", queuedTaskID, slots)
 	}
 
 	resp, body = getJSONMap(t, a.srv, "/api/v1/stations/SCENE-L2/summary?since="+since)
@@ -237,6 +254,24 @@ func TestAPI_Stations_PauseUnpause_AuthAndDispatch(t *testing.T) {
 	summary := body["station"].(map[string]any)
 	if got := int(summary["queued_count"].(float64)); got != 1 {
 		t.Fatalf("paused queued_count = %d, want 1", got)
+	}
+	slots, _ := summary["slots"].([]any)
+	foundHeld := false
+	for _, raw := range slots {
+		slot := raw.(map[string]any)
+		if slot["task_id"] != taskID {
+			continue
+		}
+		foundHeld = true
+		if slot["kind"] != "queued" || slot["state"] != "accepted" {
+			t.Fatalf("held task slot = %v, want queued/accepted", slot)
+		}
+		if slot["run_id"] != nil || slot["retry_index"] != nil {
+			t.Fatalf("held task slot must have no run identity: %v", slot)
+		}
+	}
+	if !foundHeld {
+		t.Fatalf("held task %s missing from paused summary slots: %v", taskID, slots)
 	}
 	counts := summary["counts"].(map[string]any)
 	if got := int(counts["failure"].(float64)); got != 0 {
