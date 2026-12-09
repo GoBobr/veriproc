@@ -46,8 +46,9 @@ output marked with `publish` is queued for **publication** to its target rolling
 The **publisher** loop:
 
 - runs periodically (batch-based), independent of the dispatcher;
-- copies/moves/links each pending output into the target archive using the station's
-  `publish.mode` (`copy`/`move`/`link`);
+- places each pending output into the target archive using the station's
+  `publish.mode` (`copy`/`move`/`symlink`/`hardlink` — see
+  [Stations & Job Orders §6.5](06-stations.md#publication-modes));
 - records a publication entry with the target path and method.
 
 Publication is **asynchronous**: a run can be `complete` before all its outputs are

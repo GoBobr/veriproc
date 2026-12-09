@@ -73,7 +73,7 @@ outputs:
     mandatory: true
     publish:
       rolling_archive: proc-ra # publish validated output back to this archive
-      mode: copy               # copy | move | link
+      mode: copy               # copy | move | symlink | hardlink
 
 downstream:
   - station_id: statB          # route a downstream task on canonical success
@@ -81,44 +81,45 @@ downstream:
 
 ### Field reference
 
-| Section | Key | Meaning |
-|---------|-----|---------|
-| top | `station_id` | Unique station identifier referenced by tasks and `downstream`. |
-| top | `station_name` | Human-readable name. |
-| top | `schema_version` | Station schema identifier (`veriproc.station/v1`). |
-| top | `description` | Free text. |
-| `execution` | `mode` | Executor type to use (`local`, `stub`, `slurm-native`, `slurm-docker`). If omitted, `executor.default` is used. |
-| `execution` | `executable` | Program/script to run, relative to the station directory or absolute. |
-| `execution` | `args` | Optional argument list; context references are resolved per element. |
-| `execution` | `resources` / `slurm` / `container` | Optional per-station execution hints for SLURM/Docker. `container.entrypoint` (see below) overrides the image ENTRYPOINT. `resources.mem_gb` and `resources.cpus_per_task` become `sbatch --mem` / `--cpus-per-task` requests (sizing hints by default). With `resources.enforce_container_limits: true` they additionally become hard `docker run --memory` / `--cpus` container caps in `slurm-docker` mode; omitted resources stay unlimited. |
-| `joborder` | `format` | `none` (no file), `yaml`, `json`, or `toml`. |
-| `joborder` | `name` | Output filename for the job order in the working root. |
-| `joborder` | `include` | Station-provided fields placed at the **root** of the job order. |
-| `joborder` | `meta` | When `false`, omit the generated `veriproc_meta` group from the file (audit is still recorded out of band). |
-| `joborder` | `preprocess_script` | Optional path to an executable run **before** the job order is rendered. Its stdout (`KEY=VALUE` lines) is injected into the context as `<prep.KEY>` / `.PrepVars["KEY"]`. |
-| `joborder` | `preprocess_args` | Argument list passed to `preprocess_script`; supports `{input:FILE_TYPE}` tokens and context references. |
-| `inputs[]` | `file_type` | The product/aux file type to resolve. |
-| `inputs[]` | `category` | Which `product_categories` entry to search. |
-| `inputs[]` | `window_match` | Selection rule (see below). |
-| `inputs[]` | `source` | `rolling` (default — window matching over category folders) or `upstream` — the file list comes from the creating task's task-out `inputs:` payload (see §6.6). |
-| `inputs[]` | `margins` | `[before, after]` seconds widening the match window. |
-| `inputs[]` | `mandatory` | If true, the run fails when no match is found. |
-| `inputs[]` | `object_kind` | `file` (default) or `directory`. |
-| `inputs[]` | `filter` | Optional list of filter rules applied after window matching (see below). |
-| `outputs[]` | `file_type` | Declared output type, validated after execution. |
-| `outputs[]` | `mandatory` | If true, the run fails if the output is missing. |
-| `outputs[]` | `directory` | Custom directory where the workload writes this output. Supports context references (e.g. `<working_root>/output2/`). Defaults to `<working_root>/output/`. The daemon resolves this path, writes it into the `outputs[].directory` field of the job order, and looks in this directory during output validation. |
-| `outputs[]` | `publish` | Optional: `rolling_archive` target and `mode` (`copy`/`move`/`link`). |
-| `downstream[]` | `station_id` | Stations to route to on canonical success. |
+| Section          | Key                                       | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ---------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| top              | `station_id`                            | Unique station identifier referenced by tasks and `downstream`.                                                                                                                                                                                                                                                                                                                                                                                                  |
+| top              | `station_name`                          | Human-readable name.                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| top              | `schema_version`                        | Station schema identifier (`veriproc.station/v1`).                                                                                                                                                                                                                                                                                                                                                                                                               |
+| top              | `description`                           | Free text.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `execution`    | `mode`                                  | Executor type to use (`local`, `stub`, `slurm-native`, `slurm-docker`). If omitted, `executor.default` is used.                                                                                                                                                                                                                                                                                                                                          |
+| `execution`    | `executable`                            | Program/script to run, relative to the station directory or absolute.                                                                                                                                                                                                                                                                                                                                                                                              |
+| `execution`    | `args`                                  | Optional argument list; context references are resolved per element.                                                                                                                                                                                                                                                                                                                                                                                               |
+| `execution`    | `resources` / `slurm` / `container` | Optional per-station execution hints for SLURM/Docker. `container.entrypoint` (see below) overrides the image ENTRYPOINT. `resources.mem_gb` and `resources.cpus_per_task` become `sbatch --mem` / `--cpus-per-task` requests (sizing hints by default). With `resources.enforce_container_limits: true` they additionally become hard `docker run --memory` / `--cpus` container caps in `slurm-docker` mode; omitted resources stay unlimited. |
+| `joborder`     | `format`                                | `none` (no file), `yaml`, `json`, or `toml`.                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `joborder`     | `name`                                  | Output filename for the job order in the working root.                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `joborder`     | `include`                               | Station-provided fields placed at the **root** of the job order.                                                                                                                                                                                                                                                                                                                                                                                             |
+| `joborder`     | `meta`                                  | When `false`, omit the generated `veriproc_meta` group from the file (audit is still recorded out of band).                                                                                                                                                                                                                                                                                                                                                    |
+| `joborder`     | `preprocess_script`                     | Optional path to an executable run **before** the job order is rendered. Its stdout (`KEY=VALUE` lines) is injected into the context as `<prep.KEY>` / `.PrepVars["KEY"]`.                                                                                                                                                                                                                                                                             |
+| `joborder`     | `preprocess_args`                       | Argument list passed to `preprocess_script`; supports `{input:FILE_TYPE}` tokens and context references.                                                                                                                                                                                                                                                                                                                                                       |
+| `inputs[]`     | `file_type`                             | The product/aux file type to resolve.                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `inputs[]`     | `category`                              | Which `product_categories` entry to search.                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `inputs[]`     | `window_match`                          | Selection rule (see below).                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `inputs[]`     | `source`                                | `rolling` (default — window matching over category folders) or `upstream` — the file list comes from the creating task's task-out `inputs:` payload (see §6.6).                                                                                                                                                                                                                                                                                           |
+| `inputs[]`     | `margins`                               | `[before, after]` seconds widening the match window.                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `inputs[]`     | `mandatory`                             | If true, the run fails when no match is found.                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `inputs[]`     | `object_kind`                           | `file` (default) or `directory`.                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `inputs[]`     | `filter`                                | Optional list of filter rules applied after window matching (see below).                                                                                                                                                                                                                                                                                                                                                                                           |
+| `outputs[]`    | `file_type`                             | Declared output type, validated after execution.                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `outputs[]`    | `mandatory`                             | If true, the run fails if the output is missing.                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `outputs[]`    | `multiple`                              | If true, capture **all** files matching the output pattern as individual artifacts instead of only one. Required for fan-out outputs (one file per slot/granule); see [Multi-file outputs](#multi-file-fan-out-outputs). Defaults to false.                                                                                                                                                                                                                   |
+| `outputs[]`    | `directory`                             | Custom directory where the workload writes this output. Supports context references (e.g. `<working_root>/output2/`). Defaults to `<working_root>/output/`. The daemon resolves this path, writes it into the `outputs[].directory` field of the job order, and looks in this directory during output validation.                                                                                                                                            |
+| `outputs[]`    | `publish`                               | Optional: `rolling_archive` target and `mode` (`copy`/`move`/`symlink`/`hardlink`). See [Publication modes](#publication-modes).                                                                                                                                                                                                                                                                                                                                                                                    |
+| `downstream[]` | `station_id`                            | Stations to route to on canonical success.                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 ### Input window-match rules
 
-| Value | Selects inputs that… |
-|-------|----------------------|
-| `none` | are not time-filtered. |
-| `overlaps` | overlap the (margin-adjusted) processing window. |
-| `within_window` (a.k.a. `fully_within`) | fall fully inside the window. |
-| `covers_window` | fully cover the window. |
+| Value                                       | Selects inputs that…                            |
+| ------------------------------------------- | ------------------------------------------------ |
+| `none`                                    | are not time-filtered.                           |
+| `overlaps`                                | overlap the (margin-adjusted) processing window. |
+| `within_window` (a.k.a. `fully_within`) | fall fully inside the window.                    |
+| `covers_window`                           | fully cover the window.                          |
 
 Selection uses the classical filename pattern from `naming.filenames` (the `<TOKEN>`
 template with `?`/`*` wildcards) to parse start/end times from candidate filenames, then
@@ -171,12 +172,12 @@ inputs:
         equals_to: <env:MISSION_ID>  # from environment variable, expanded at startup
 ```
 
-| Field | Required | Meaning |
-|-------|----------|---------|
-| `rule` | yes | Filter rule name. Currently only `filename_component` is supported. |
-| `component` | for `filename_component` | Parsed filename component to compare (e.g. `MISSION_ID`). Case-insensitive. |
+| Field                | Required                                     | Meaning                                                                                                                                        |
+| -------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rule`             | yes                                          | Filter rule name. Currently only `filename_component` is supported.                                                                          |
+| `component`        | for `filename_component`                   | Parsed filename component to compare (e.g. `MISSION_ID`). Case-insensitive.                                                                  |
 | `source_file_type` | one of `source_file_type` or `equals_to` | `file_type` of the already-resolved input to take the reference value from. Must not be the same `file_type` as the filtered input itself. |
-| `equals_to` | one of `source_file_type` or `equals_to` | Constant string to compare against. May contain `<key>` context references or `<env:VAR>` expansion tokens. |
+| `equals_to`        | one of `source_file_type` or `equals_to` | Constant string to compare against. May contain `<key>` context references or `<env:VAR>` expansion tokens.                                |
 
 **Behaviour details:**
 
@@ -197,10 +198,10 @@ Station configuration values can reference the **station context** — a namespa
 from instance `definitions`, `execution_env`, the station's own config, and reserved
 runtime keys. Two syntaxes:
 
-| Form | Example | Behavior |
-|------|---------|----------|
-| **Full reference** | `<facility>` or `<facility.processing_center>` | Replaces the whole value, **preserving type** (scalar, map, or list). |
-| **Embedded reference** | `out_<generic_mode>_v1` | Interpolated into a string; the reference **must resolve to a scalar**. |
+| Form                         | Example                                            | Behavior                                                                      |
+| ---------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------- |
+| **Full reference**     | `<facility>` or `<facility.processing_center>` | Replaces the whole value, **preserving type** (scalar, map, or list).   |
+| **Embedded reference** | `out_<generic_mode>_v1`                          | Interpolated into a string; the reference **must resolve to a scalar**. |
 
 References are resolved in:
 
@@ -299,12 +300,12 @@ Prep-script output values are always strings. When a `<prep.KEY>` reference is u
 in a YAML joborder field that expects a number or boolean, append a **type-cast
 suffix** to convert the value automatically:
 
-| Syntax | Result type | Example |
-|--------|-------------|---------|
-| `<prep.KEY:int>` | 64-bit integer | `start_scanline: <prep.MIN_SCANLINE:int>` |
-| `<prep.KEY:float>` | 64-bit float | `threshold: <prep.THRESHOLD:float>` |
-| `<prep.KEY:bool>` | boolean | `verbose: <prep.VERBOSE:bool>` |
-| `<prep.KEY:string>` | string (trims whitespace) | `label: <prep.LABEL:string>` |
+| Syntax                | Result type               | Example                                     |
+| --------------------- | ------------------------- | ------------------------------------------- |
+| `<prep.KEY:int>`    | 64-bit integer            | `start_scanline: <prep.MIN_SCANLINE:int>` |
+| `<prep.KEY:float>`  | 64-bit float              | `threshold: <prep.THRESHOLD:float>`       |
+| `<prep.KEY:bool>`   | boolean                   | `verbose: <prep.VERBOSE:bool>`            |
+| `<prep.KEY:string>` | string (trims whitespace) | `label: <prep.LABEL:string>`              |
 
 Without a cast suffix the value stays a string, which yaml.v3 may quote when the
 content looks like a number or timestamp. With `:int` / `:float` / `:bool` the YAML
@@ -353,11 +354,11 @@ joborder:
 
 #### Failure behaviour
 
-| Condition | Result |
-|-----------|--------|
-| Script exits with non-zero code | Run transitions to `failed`; task is marked `failed`. |
-| Stdout contains a line that is not `KEY=VALUE`, blank, or `#` comment | Run transitions to `failed`. |
-| `{input:FILE_TYPE}` references a type with no present entries | Run transitions to `failed`. |
+| Condition                                                                 | Result                                                    |
+| ------------------------------------------------------------------------- | --------------------------------------------------------- |
+| Script exits with non-zero code                                           | Run transitions to `failed`; task is marked `failed`. |
+| Stdout contains a line that is not `KEY=VALUE`, blank, or `#` comment | Run transitions to `failed`.                            |
+| `{input:FILE_TYPE}` references a type with no present entries           | Run transitions to `failed`.                            |
 
 The failure message always names the script and the underlying cause.
 
@@ -411,6 +412,44 @@ cp result.nc "$VERIPROC_WORKING_ROOT/output2/"
 
 Any context reference accepted by `joborder.include` can be used in `directory`,
 including `<instance_root>`, `<task_id>`, and instance-level `definitions` keys.
+
+### Multi-file (fan-out) outputs
+
+By default an output declaration captures a **single** filesystem object. When the
+workload writes one file per forecast slot, granule, or sub-window, declare
+`multiple: true`; otherwise only one matching file is kept and the rest are never
+recorded as artifacts or published:
+
+```yaml
+outputs:
+  - file_type: SCE_2__CAMF___AX
+    mandatory: true
+    multiple: true           # one file per 3-hour slot, 9 per run
+    publish:
+      rolling_archive: adpp-ra
+      mode: copy
+```
+
+With `multiple: true`, every object matching the effective filename pattern (or the
+output `pattern` glob) is recorded as a separate artifact and published independently.
+Matching uses the same rules as single-output validation, and a mandatory output still
+fails the run when no match exists.
+
+### Publication modes
+
+`publish.mode` controls how a validated output is placed into the target rolling archive:
+
+| Mode | Behavior |
+|------|----------|
+| `copy` (default) | Real byte-for-byte copy via a temporary `.part` file and atomic rename. Produces an independent file (separate inode) and works across filesystems, at the cost of extra disk space and copy time. |
+| `move` | `rename` when source and archive share a filesystem; otherwise copy + delete of the source. The working-root artifact is removed. |
+| `symlink` | The archive entry is a symbolic link pointing back at the working-root output; no data is copied. |
+| `hardlink` | The archive entry is a hard link to the working-root output: same inode, no extra disk space, but both paths must be on the same filesystem. Not supported for directory outputs. |
+
+Publishing is idempotent: an already-existing target is left untouched. Use `copy` when
+the archive must hold an independent long-lived object (the working-root output may be
+cleaned up later), `hardlink` when both locations share a filesystem and disk space
+matters, and `symlink` when a link back to the producing run is acceptable.
 
 ## 6.6 Downstream routing
 
