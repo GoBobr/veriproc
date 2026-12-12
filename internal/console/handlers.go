@@ -617,6 +617,83 @@ func (g *Gateway) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (g *Gateway) handleRunArtifacts(w http.ResponseWriter, r *http.Request) {
+	instanceID := r.PathValue("instance_id")
+	taskID := r.PathValue("task_id")
+	retryIndex, err := strconv.Atoi(r.PathValue("retry_index"))
+	if err != nil || retryIndex < 0 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "retry_index must be a non-negative integer")
+		return
+	}
+	inst, ok := g.instance(instanceID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "unknown_instance", "instance not configured")
+		return
+	}
+	run, err := ResolveRunByTaskAndRetry(r.Context(), inst.client, taskID, retryIndex)
+	if err != nil || RunIDOf(run) == "" {
+		var ue *UpstreamError
+		if errors.As(err, &ue) {
+			writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
+			return
+		}
+		writeErr(w, http.StatusNotFound, "not_found", "no run for task/retry")
+		return
+	}
+	out, err := inst.client.ListRunArtifacts(r.Context(), RunIDOf(run))
+	if err != nil {
+		writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (g *Gateway) handleRepublishRun(w http.ResponseWriter, r *http.Request) {
+	instanceID := r.PathValue("instance_id")
+	taskID := r.PathValue("task_id")
+	retryIndex, err := strconv.Atoi(r.PathValue("retry_index"))
+	if err != nil || retryIndex < 0 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "retry_index must be a non-negative integer")
+		return
+	}
+	inst, ok := g.instance(instanceID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "unknown_instance", "instance not configured")
+		return
+	}
+	p, _ := PrincipalFromContext(r.Context())
+	var body map[string]any
+	if r.Body != nil {
+		dec := json.NewDecoder(r.Body)
+		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+	}
+	if body == nil {
+		body = map[string]any{}
+	}
+	run, err := ResolveRunByTaskAndRetry(r.Context(), inst.client, taskID, retryIndex)
+	if err != nil || RunIDOf(run) == "" {
+		g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, TaskID: taskID, RetryIndex: &retryIndex, Action: "republish", Status: "error", Message: errString(err)})
+		var ue *UpstreamError
+		if errors.As(err, &ue) {
+			writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
+			return
+		}
+		writeErr(w, http.StatusNotFound, "not_found", "no run for task/retry")
+		return
+	}
+	out, err := inst.client.RepublishRun(r.Context(), RunIDOf(run), body)
+	if err != nil {
+		g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, TaskID: taskID, RetryIndex: &retryIndex, Action: "republish", Status: "error", Message: err.Error()})
+		writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
+		return
+	}
+	g.audit(r.Context(), AuditEntry{Subject: p.Subject, InstanceID: instanceID, TaskID: taskID, RetryIndex: &retryIndex, Action: "republish", Status: "ok", Message: "publication enqueued"})
+	writeJSON(w, http.StatusAccepted, out)
+}
+
 func (g *Gateway) handleHideRun(w http.ResponseWriter, r *http.Request) {
 	instanceID := r.PathValue("instance_id")
 	taskID := r.PathValue("task_id")

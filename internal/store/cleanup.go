@@ -17,6 +17,7 @@ type DeletionCounts struct {
 	Jobs                 int `json:"jobs"`
 	Artifacts            int `json:"artifacts"`
 	Publications         int `json:"publications"`
+	PublicationAttempts  int `json:"publication_attempts"`
 	Manifests            int `json:"manifests"`
 	ManifestEntries      int `json:"manifest_entries"`
 	DeduplicationRecords int `json:"deduplication_records"`
@@ -34,6 +35,7 @@ func (c *DeletionCounts) Add(o DeletionCounts) {
 	c.Jobs += o.Jobs
 	c.Artifacts += o.Artifacts
 	c.Publications += o.Publications
+	c.PublicationAttempts += o.PublicationAttempts
 	c.Manifests += o.Manifests
 	c.ManifestEntries += o.ManifestEntries
 	c.DeduplicationRecords += o.DeduplicationRecords
@@ -432,7 +434,20 @@ func deleteRunRows(ctx context.Context, q querier, runIDs []string, c *DeletionC
 	}
 	ph, args := placeholders(runIDs)
 
-	// Rolling-archive publications (reference both artifacts and runs).
+	// Publication attempts first (FK to publications); then the publications
+	// themselves (reference both artifacts and runs). Non-cascade run deletion
+	// retains these records via nullifyRunFKs, as publication history is
+	// independent of the run lifecycle.
+	if n, err := execCount(ctx, q,
+		`DELETE FROM publication_attempts WHERE publication_id IN (
+			SELECT publication_id FROM rolling_archive_publications
+			WHERE producing_run_id IN (`+ph+`)
+			   OR artifact_id IN (SELECT artifact_id FROM artifacts WHERE producing_run_id IN (`+ph+`)))`,
+		append(args, args...)...); err != nil {
+		return err
+	} else {
+		c.PublicationAttempts += n
+	}
 	if n, err := execCount(ctx, q,
 		`DELETE FROM rolling_archive_publications WHERE producing_run_id IN (`+ph+`)
 		 OR artifact_id IN (SELECT artifact_id FROM artifacts WHERE producing_run_id IN (`+ph+`))`,

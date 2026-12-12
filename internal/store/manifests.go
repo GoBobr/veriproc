@@ -23,6 +23,16 @@ type ManifestRecord struct {
 	Entries    []ManifestEntry
 }
 
+// InputConsumer identifies a run that selected an archive/physical input path.
+type InputConsumer struct {
+	EntryID         string `json:"entry_id"`
+	RunID           string `json:"run_id"`
+	TaskID          string `json:"task_id"`
+	RetryIndex      int    `json:"retry_index"`
+	Path            string `json:"path"`
+	SourceArchiveID string `json:"source_archive_id,omitempty"`
+}
+
 // ManifestEntry is one resolved input row.
 type ManifestEntry struct {
 	EntryID                  string
@@ -153,6 +163,36 @@ func (r *ManifestRepo) GetByRun(ctx context.Context, runID string) (*ManifestRec
 		m.Entries = append(m.Entries, e)
 	}
 	return &m, rows.Err()
+}
+
+// ListInputConsumers returns runs that selected physicalPath. When archiveID
+// and targetPath are supplied, archive-derived paths are matched as well, so
+// an overwrite can be guarded even if its absolute mount differs.
+func (r *ManifestRepo) ListInputConsumers(ctx context.Context, physicalPath, archiveID, targetPath string) ([]InputConsumer, error) {
+	rows, err := r.q.QueryContext(ctx, `
+		SELECT e.entry_id, COALESCE(e.path, ''), COALESCE(e.source_archive_id, ''),
+		       m.run_id, r.task_id, r.retry_index
+		FROM resolved_input_entries e
+		JOIN resolved_input_manifests m ON m.manifest_id = e.manifest_id
+		JOIN runs r ON r.run_id = m.run_id
+		WHERE (? <> '' AND e.path = ?)
+		   OR (? <> '' AND e.source_archive_id = ? AND (e.path = ? OR e.path LIKE ?))
+		ORDER BY m.run_id, e.entry_id`,
+		physicalPath, physicalPath,
+		archiveID, archiveID, physicalPath, "%/"+targetPath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []InputConsumer
+	for rows.Next() {
+		var c InputConsumer
+		if err := rows.Scan(&c.EntryID, &c.Path, &c.SourceArchiveID, &c.RunID, &c.TaskID, &c.RetryIndex); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 // FingerprintRecord is one processing fingerprint (Spec §4.3.10).

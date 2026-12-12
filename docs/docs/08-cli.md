@@ -33,6 +33,7 @@ veriproc station list
 | `run get <run_ref>` | `GET /api/v1/runs/{id}` |
 | `run list` | `GET /api/v1/runs` |
 | `run jobs <run_ref>` | `GET /api/v1/runs/{id}/jobs` |
+| `run republish <run_ref>` | `POST /api/v1/runs/{id}/republish` |
 | `run delete <run_ref>` | `DELETE /api/v1/runs/{id}` |
 | `artifact list --run <run_ref>` | `GET /api/v1/runs/{id}/artifacts` |
 | `logs <run_ref>` | `GET /api/v1/runs/{id}/logs` |
@@ -184,7 +185,34 @@ worst per-run outcome:
 - `promote` forces a `duplicate` run to become canonical (reason required), routing it
   downstream. Use when a duplicate's outputs should supersede the original.
 
-## 8.8 `group`
+## 8.8 `run republish`
+
+```bash
+veriproc run republish [--publication PUB_ID]... [--on-existing verify|overwrite|skip] \
+  [--force --reason "<text>"] [--yes] TASK_ID/rN
+```
+
+`run republish` calls only the documented republish endpoint. It **enqueues**
+publication of already-validated outputs and renders the `202 Accepted`
+accepted/current states; it never waits for file movement and never creates a
+new run, retry index, task, or scheduler job. Repeating the command is
+idempotent for the same logical publication.
+
+- `--publication` is repeatable and defaults to all publications of the run.
+- `--on-existing` sends the explicit effective policy. `skip` preserves an
+  existing target and can surface `verification_outcome=skipped_existing`; it
+  does not claim a byte match.
+- `--force` is an audited overwrite override for targets already consumed as
+  downstream inputs and requires `--reason` and `--on-existing overwrite`.
+- `--on-existing overwrite` requires a terminal confirmation; non-interactive
+  use must pass `--yes`. Declining the prompt exits `0` without a POST.
+- Server rejections map to the normal failure exits (for example `409` →
+  exit `5`) and preserve the upstream error message.
+
+The endpoint returns `202` even when current state is still `pending`; use
+`run get` or artifact/publication summaries to observe the eventual result.
+
+## 8.9 `group`
 
 ```bash
 veriproc group list [--state <state>] [--limit <n>]
@@ -195,7 +223,7 @@ veriproc group close <split_group_id>
 Lists/inspects split groups (with `member_count`, `canonical_count`, `failed_count`) and
 closes a group to finalize fan-in. See [Operations §11.4](11-operations.md).
 
-## 8.9 `station`
+## 8.10 `station`
 
 ```bash
 veriproc station list
@@ -221,7 +249,7 @@ folder (the same set the daemon warns about at startup). It lists the candidates
 and asks for confirmation unless `--yes` is given; `--purge` applies the purge semantics
 above to each retired station. Use it to clean up after renaming several stations.
 
-## 8.10 `clean`
+## 8.11 `clean`
 
 Bulk deletion by time cutoff.
 
@@ -245,7 +273,7 @@ Timestamps accept the formats listed in [§8.16 Timestamp formats](#816-timestam
 Canonical runs are protected by the daemon's cleaning rules; see
 [Operations §11.5](11-operations.md).
 
-## 8.11 `users` — access-profile management
+## 8.12 `users` — access-profile management
 
 ```bash
 veriproc users list   [--profile PATH]
@@ -280,7 +308,7 @@ veriproc users list
 VERIPROC_TOKEN=<your-operator-token> veriproc users revoke bob
 ```
 
-## 8.12 `health`, `readiness`, `version`
+## 8.13 `health`, `readiness`, `version`
 
 ```bash
 veriproc health         # GET /health
@@ -288,7 +316,7 @@ veriproc readiness      # GET /readiness
 veriproc version [--check-api]   # local version; --check-api also queries the daemon
 ```
 
-## 8.13 Output formats
+## 8.14 Output formats
 
 - `table` (default) — human-readable columns.
 - `json` — raw API JSON.
@@ -296,7 +324,7 @@ veriproc version [--check-api]   # local version; --check-api also queries the d
 
 Use `json`/`yaml` for scripting; `table` for interactive use.
 
-## 8.14 Guest fallback on a rejected credential
+## 8.15 Guest fallback on a rejected credential
 
 Against a daemon with `auth.allow_unauthenticated_readers: true`, a read command whose
 credential was **rejected** (a typo, a revoked token, a stale `VERIPROC_TOKEN` left in a
@@ -314,7 +342,7 @@ diagnostic, not an error. It never echoes the credential value.
 A **mutating** command is not covered by the fallback: the daemon rejects a rejected
 credential on a mutating endpoint, and the CLI exits `6`.
 
-## 8.15 Exit codes
+## 8.16 Exit codes
 
 | Code | Name | Meaning |
 |------|------|---------|
@@ -331,7 +359,7 @@ credential on a mutating endpoint, and the CLI exits `6`.
 These map onto the HTTP status codes returned by the daemon (see
 [REST API](09-rest-api.md)).
 
-## 8.16 Timestamp formats
+## 8.17 Timestamp formats
 
 The `--start`, `--end` (submit), `--before`, and `--after` (clean) flags accept
 the following timestamp formats. All results are normalized to UTC; forms without

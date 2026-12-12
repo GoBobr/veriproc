@@ -43,6 +43,7 @@ type UpstreamClient interface {
 	GetRun(ctx context.Context, runID string) (map[string]any, error)
 	ListRunJobs(ctx context.Context, runID string) (map[string]any, error)
 	ListRunArtifacts(ctx context.Context, runID string) (map[string]any, error)
+	RepublishRun(ctx context.Context, runID string, body map[string]any) (map[string]any, error)
 	ListRunLogs(ctx context.Context, runID string) (map[string]any, error)
 	CancelRun(ctx context.Context, runID string, body map[string]any) (map[string]any, error)
 	// DeleteRun issues the upstream run deletion (DELETE /api/v1/runs/{run_id})
@@ -451,6 +452,15 @@ func (c *HTTPUpstreamClient) ListRunJobs(ctx context.Context, runID string) (map
 func (c *HTTPUpstreamClient) ListRunArtifacts(ctx context.Context, runID string) (map[string]any, error) {
 	var out map[string]any
 	err := c.do(ctx, "GET", "/api/v1/runs/"+url.PathEscape(runID)+"/artifacts", nil, nil, &out)
+	return out, err
+}
+
+func (c *HTTPUpstreamClient) RepublishRun(ctx context.Context, runID string, body map[string]any) (map[string]any, error) {
+	if body == nil {
+		body = map[string]any{}
+	}
+	var out map[string]any
+	err := c.do(ctx, http.MethodPost, "/api/v1/runs/"+url.PathEscape(runID)+"/republish", nil, body, &out)
 	return out, err
 }
 

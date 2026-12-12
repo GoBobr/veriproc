@@ -41,6 +41,11 @@ type deletedCall struct {
 	DryRun bool
 }
 
+type republishCall struct {
+	RunID string
+	Body  map[string]any
+}
+
 // fakeUpstream is a deterministic in-memory UpstreamClient used by gateway
 // handler tests. It records the calls it receives so assertions can verify
 // upstream interactions.
@@ -68,6 +73,10 @@ type fakeUpstream struct {
 	deleteErr        error
 	deletedRuns      []deletedCall
 	deletedTasks     []deletedCall
+	republishCalls   []republishCall
+	republishResp    map[string]any
+	republishErr     error
+	artifactResp     map[string]map[string]any
 	taskRuns         map[string][]map[string]any
 	tasks            map[string]map[string]any
 	taskList         []map[string]any
@@ -205,8 +214,29 @@ func (f *fakeUpstream) GetRun(_ context.Context, runID string) (map[string]any, 
 func (f *fakeUpstream) ListRunJobs(_ context.Context, _ string) (map[string]any, error) {
 	return map[string]any{"items": []any{}}, nil
 }
-func (f *fakeUpstream) ListRunArtifacts(_ context.Context, _ string) (map[string]any, error) {
+func (f *fakeUpstream) ListRunArtifacts(_ context.Context, runID string) (map[string]any, error) {
+	if f.artifactResp != nil {
+		if out, ok := f.artifactResp[runID]; ok {
+			return out, nil
+		}
+		return nil, &UpstreamError{Status: http.StatusNotFound, Body: "not found"}
+	}
 	return map[string]any{"items": []any{}}, nil
+}
+func (f *fakeUpstream) RepublishRun(_ context.Context, runID string, body map[string]any) (map[string]any, error) {
+	f.mu.Lock()
+	cp := make(map[string]any, len(body))
+	for k, v := range body {
+		cp[k] = v
+	}
+	f.republishCalls = append(f.republishCalls, republishCall{RunID: runID, Body: cp})
+	resp := f.republishResp
+	err := f.republishErr
+	f.mu.Unlock()
+	if resp == nil {
+		resp = map[string]any{"accepted": true, "publications": []any{}}
+	}
+	return resp, err
 }
 func (f *fakeUpstream) ListRunLogs(_ context.Context, _ string) (map[string]any, error) {
 	return map[string]any{"items": []any{}}, nil
@@ -1037,6 +1067,9 @@ func (f *fakeFailingUpstream) ListRunJobs(_ context.Context, _ string) (map[stri
 	return nil, f.err
 }
 func (f *fakeFailingUpstream) ListRunArtifacts(_ context.Context, _ string) (map[string]any, error) {
+	return nil, f.err
+}
+func (f *fakeFailingUpstream) RepublishRun(_ context.Context, _ string, _ map[string]any) (map[string]any, error) {
 	return nil, f.err
 }
 func (f *fakeFailingUpstream) ListRunLogs(_ context.Context, _ string) (map[string]any, error) {

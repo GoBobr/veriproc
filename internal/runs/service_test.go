@@ -16,6 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/gobobr/veriproc/internal/executor"
+	"github.com/gobobr/veriproc/internal/publisher"
 	"github.com/gobobr/veriproc/internal/runs"
 	"github.com/gobobr/veriproc/internal/stations"
 	"github.com/gobobr/veriproc/internal/store"
@@ -86,11 +87,12 @@ printf '{"station":"%s","parent_input":"ok"}\n' "$VERIPROC_STATION_ID" > "$VERIP
 	runN := 0
 	rsvc := runs.NewService(runs.Config{Store: st, Executors: executor.NewSingleExecutorRegistry(executor.NewLocalExecutor(nil)), Resolver: reg, WorkingRootBase: filepath.Join(dir, "work"), InstanceID: "test-instance", Facility: map[string]string{"environment": "TEST"}, RollingArchives: map[string]string{"hot": archive}, ProductCategories: map[string][]string{"product": {"rolling:hot"}}, Generators: map[string]string{"job_order": "test-generator-v1"}, IDFactory: func() string { runN++; return "run-local-" + strconv.Itoa(runN) }})
 	disp := runs.NewDispatcher(rsvc, time.Millisecond, testLogger())
+	pub := newTestPublisher(rsvc, map[string]string{"hot": archive})
 	res, err := tsvc.Submit(ctx, tasks.SubmitInput{Destination: tasks.Destination{StationID: "STATION-A"}, Window: tasks.Window{Start: time.Date(2025, 7, 3, 11, 15, 0, 0, time.UTC), End: time.Date(2025, 7, 3, 11, 30, 0, 0, time.UTC)}})
 	if err != nil {
 		t.Fatalf("submit: %v", err)
 	}
-	waitForTaskState(t, ctx, st, disp, res.Task.TaskID, "completed")
+	waitForTaskStateWithPublisher(t, ctx, st, disp, pub, res.Task.TaskID, "completed")
 
 	parent, _ := st.Tasks().Get(ctx, res.Task.TaskID)
 	runA, _ := st.Runs().Get(ctx, parent.CanonicalRunID)
@@ -160,7 +162,7 @@ printf '{"station":"%s","parent_input":"ok"}\n' "$VERIPROC_STATION_ID" > "$VERIP
 	if len(page.Items) != 1 || page.Items[0].DestinationStationID != "STATION-B" {
 		t.Fatalf("downstream tasks = %#v", page.Items)
 	}
-	waitForTaskState(t, ctx, st, disp, page.Items[0].TaskID, "completed")
+	waitForTaskStateWithPublisher(t, ctx, st, disp, pub, page.Items[0].TaskID, "completed")
 }
 
 func TestRuns_JoinDownstreamWaitsForAllMandatoryInputs(t *testing.T) {
@@ -209,13 +211,14 @@ printf 'joined\n' > "$VERIPROC_RUN_DIR/C_OUT.dat"
 	runN := 0
 	rsvc := runs.NewService(runs.Config{Store: st, Executors: executor.NewSingleExecutorRegistry(executor.NewLocalExecutor(nil)), Resolver: reg, WorkingRootBase: filepath.Join(dir, "work"), RollingArchives: map[string]string{"hot": archive}, ProductCategories: map[string][]string{"product": {"rolling:hot"}}, IDFactory: func() string { runN++; return "run-join-" + strconv.Itoa(runN) }})
 	disp := runs.NewDispatcher(rsvc, time.Millisecond, testLogger())
+	pub := newTestPublisher(rsvc, map[string]string{"hot": archive})
 	window := tasks.Window{Start: time.Date(2025, 7, 3, 11, 15, 0, 0, time.UTC), End: time.Date(2025, 7, 3, 11, 30, 0, 0, time.UTC)}
 
 	resA, err := tsvc.Submit(ctx, tasks.SubmitInput{Destination: tasks.Destination{StationID: "JOIN-A"}, Window: window})
 	if err != nil {
 		t.Fatalf("submit A: %v", err)
 	}
-	waitForTaskState(t, ctx, st, disp, resA.Task.TaskID, "completed")
+	waitForTaskStateWithPublisher(t, ctx, st, disp, pub, resA.Task.TaskID, "completed")
 	waitForTaskCount(t, ctx, st, disp, 2)
 	cTaskID := findTaskByStation(t, ctx, st, "JOIN-C")
 	waitForTaskState(t, ctx, st, disp, cTaskID, "waiting_inputs")
@@ -228,8 +231,8 @@ printf 'joined\n' > "$VERIPROC_RUN_DIR/C_OUT.dat"
 	if err != nil {
 		t.Fatalf("submit B: %v", err)
 	}
-	waitForTaskState(t, ctx, st, disp, resB.Task.TaskID, "completed")
-	waitForTaskState(t, ctx, st, disp, cTaskID, "completed")
+	waitForTaskStateWithPublisher(t, ctx, st, disp, pub, resB.Task.TaskID, "completed")
+	waitForTaskStateWithPublisher(t, ctx, st, disp, pub, cTaskID, "completed")
 
 	page, err := st.Tasks().List(ctx, store.ListFilter{DestinationStationID: "JOIN-C", Limit: 10})
 	if err != nil {
@@ -294,11 +297,12 @@ cp input/20250703_AUX_DIR_v1/data.nc "$VERIPROC_RUN_DIR/dir-output/data.nc"
 	tsvc := tasks.NewService(st, reg, nil, func() string { return "00d1a0" })
 	rsvc := runs.NewService(runs.Config{Store: st, Executors: executor.NewSingleExecutorRegistry(executor.NewLocalExecutor(nil)), Resolver: reg, WorkingRootBase: filepath.Join(dir, "work"), RollingArchives: map[string]string{"hot": archive}, ProductCategories: map[string][]string{"product": {"rolling:hot"}}, IDFactory: func() string { return "run-dir" }})
 	disp := runs.NewDispatcher(rsvc, time.Millisecond, testLogger())
+	pub := newTestPublisher(rsvc, map[string]string{"hot": archive})
 	res, err := tsvc.Submit(ctx, tasks.SubmitInput{Destination: tasks.Destination{StationID: "DIR-STATION"}, Window: tasks.Window{Start: time.Now().UTC(), End: time.Now().UTC()}})
 	if err != nil {
 		t.Fatalf("submit: %v", err)
 	}
-	waitForTaskState(t, ctx, st, disp, res.Task.TaskID, "completed")
+	waitForTaskStateWithPublisher(t, ctx, st, disp, pub, res.Task.TaskID, "completed")
 	task, _ := st.Tasks().Get(ctx, res.Task.TaskID)
 	run, _ := st.Runs().Get(ctx, task.CanonicalRunID)
 	mf, err := st.Manifests().GetByRun(ctx, run.RunID)
@@ -356,6 +360,9 @@ func TestRuns_LocalExecutionMissingOutputFails_5_6_7_5_4(t *testing.T) {
 	run, _ := st.Runs().Get(ctx, task.LatestRunID)
 	if run.State != "failed" || run.FailureReason == "" {
 		t.Fatalf("run should fail with reason, got %#v", run)
+	}
+	if run.FailureStage != "validation" {
+		t.Fatalf("failure_stage = %q, want validation", run.FailureStage)
 	}
 }
 
@@ -446,6 +453,41 @@ func waitForTaskState(t *testing.T, ctx context.Context, st *store.Store, disp *
 	for time.Now().Before(deadline) {
 		if _, err := disp.Tick(ctx); err != nil {
 			t.Fatalf("dispatcher tick: %v", err)
+		}
+		task, err := st.Tasks().Get(ctx, taskID)
+		if err != nil {
+			t.Fatalf("get task: %v", err)
+		}
+		if task.State == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	task, _ := st.Tasks().Get(ctx, taskID)
+	t.Fatalf("task %s state = %q, want %q", taskID, task.State, want)
+}
+
+func newTestPublisher(rsvc *runs.Service, archives map[string]string) *publisher.Service {
+	adapter := runs.NewPublicationWorkerAdapter(rsvc)
+	return publisher.New(publisher.Config{
+		Archives:     archives,
+		Logger:       testLogger(),
+		Interval:     time.Hour,
+		WorkSource:   adapter,
+		ResultSink:   adapter,
+		Checkpointer: adapter,
+	})
+}
+
+func waitForTaskStateWithPublisher(t *testing.T, ctx context.Context, st *store.Store, disp *runs.Dispatcher, pub *publisher.Service, taskID, want string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := disp.Tick(ctx); err != nil {
+			t.Fatalf("dispatcher tick: %v", err)
+		}
+		if _, err := pub.Tick(ctx); err != nil {
+			t.Fatalf("publisher tick: %v", err)
 		}
 		task, err := st.Tasks().Get(ctx, taskID)
 		if err != nil {
@@ -621,6 +663,9 @@ func TestRuns_FailedJob_3_9(t *testing.T) {
 	}
 	if got.FailureReason == "" {
 		t.Error("failure_reason empty")
+	}
+	if got.FailureStage != "execution" {
+		t.Errorf("failure_stage = %q, want execution", got.FailureStage)
 	}
 }
 

@@ -71,9 +71,11 @@ writing one file.
 - **Generators.** Only the `system-default` job-order/working-root generators (plus the
   built-in template renderer) are exercised here; deployment-provided custom generator
   modules are a spec-level extension point rather than a turnkey feature in this version.
-- **Asynchronous publication.** Outputs may be published after a run reaches `complete`;
-  consumers that watch a rolling archive should not assume publication is synchronous with
-  run completion.
+- **Asynchronous publication with a completion gate.** Publication byte-copying runs in a
+  separate bounded worker, so a slow archive cannot block dispatch or API calls. Required
+  publications must reach a terminal state before the run can become `complete`; a run
+  observably remains `finalizing` with `finalization_stage=publication` while copies are
+  pending. Verification is metadata-only and does not checksum or reread large outputs.
 
 ## 13.4 Operational gotchas
 

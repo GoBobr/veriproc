@@ -446,10 +446,30 @@ fails the run when no match exists.
 | `symlink` | The archive entry is a symbolic link pointing back at the working-root output; no data is copied. |
 | `hardlink` | The archive entry is a hard link to the working-root output: same inode, no extra disk space, but both paths must be on the same filesystem. Not supported for directory outputs. |
 
-Publishing is idempotent: an already-existing target is left untouched. Use `copy` when
-the archive must hold an independent long-lived object (the working-root output may be
-cleaned up later), `hardlink` when both locations share a filesystem and disk space
-matters, and `symlink` when a link back to the producing run is acceptable.
+Use `copy` when the archive must hold an independent long-lived object (the working-root
+output may be cleaned up later), `hardlink` when both locations share a filesystem and
+disk space matters, and `symlink` when a link back to the producing run is acceptable.
+
+### Existing-target policy (`on_existing`)
+
+Validated output publication is **asynchronous**. Finalization first persists artifact and
+pending publication records, then moves the run through `finalization_stage=publication` to
+`routing` only after every required publication is terminal. A failed publication leaves
+the run `finalizing` with `failure_stage=publication`; no downstream task is created from
+unpublished data. The dispatcher and API stay responsive while a large copy is in progress.
+
+`publish.on_existing` controls what happens when the archive target already exists:
+
+| Policy | Behavior |
+|--------|---------|
+| `verify` (default) | Inspect metadata without reading file contents. A size mismatch is a conflict; the same recorded identity is an idempotent success; a same-size independent file is `unverified` and fails conservatively. |
+| `overwrite` | Replace the existing target through the same staged/atomic path. If an existing run has already selected that target as an input, overwrite is refused unless a forced, reasoned republish is used. |
+| `skip` | Explicitly keep an existing target and record success with `verification_outcome=skipped_existing`. It does not claim a byte match. If the target is absent, the object is published normally. |
+
+Verification never computes checksums or opens the whole file just to compare bytes. It uses
+object kind, size, device/inode identity, mtime, symlink link text, and the identity recorded
+before the atomic rename. Operator republish is explicit and audited; see
+[CLI §8.8](08-cli.md#88-run-republish) and [REST API §9.7](09-rest-api.md#97-republication).
 
 ## 6.6 Downstream routing
 

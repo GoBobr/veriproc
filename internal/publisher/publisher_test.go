@@ -4,12 +4,15 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
 
+	"github.com/gobobr/veriproc/internal/publication"
 	"github.com/gobobr/veriproc/internal/publisher"
 	"github.com/gobobr/veriproc/internal/store"
 )
@@ -68,11 +71,13 @@ func TestPublisher_Happy(t *testing.T) {
 		t.Fatalf("insert pub: %v", err)
 	}
 	svc := publisher.New(publisher.Config{
-		Store:       st,
-		ArchiveBase: archive,
-		Clock:       func() time.Time { return time.Unix(1700000000, 0).UTC() },
-		Logger:      zerolog.New(io.Discard),
-		Interval:    time.Hour, // not used for Tick-only tests
+		Archives:     map[string]string{"archive-1": archive},
+		Clock:        func() time.Time { return time.Unix(1700000000, 0).UTC() },
+		Logger:       zerolog.New(io.Discard),
+		Interval:     time.Hour, // not used for Tick-only tests
+		WorkSource:   &storeWorkSource{st: st},
+		ResultSink:   &storeResultSink{st: st},
+		Checkpointer: &storeCheckpointer{st: st},
 	})
 	if _, err := svc.Tick(ctx); err != nil {
 		t.Fatalf("Tick: %v", err)
@@ -115,7 +120,13 @@ func TestPublisher_DirectoryArtifact(t *testing.T) {
 		t.Fatalf("insert pub: %v", err)
 	}
 	archive := t.TempDir()
-	svc := publisher.New(publisher.Config{Store: st, ArchiveBase: archive, Logger: zerolog.New(io.Discard)})
+	svc := publisher.New(publisher.Config{
+		Archives:     map[string]string{"archive-1": archive},
+		Logger:       zerolog.New(io.Discard),
+		WorkSource:   &storeWorkSource{st: st},
+		ResultSink:   &storeResultSink{st: st},
+		Checkpointer: &storeCheckpointer{st: st},
+	})
 	if _, err := svc.Tick(ctx); err != nil {
 		t.Fatalf("Tick: %v", err)
 	}
@@ -161,9 +172,11 @@ func TestPublisher_FailureMissingSource(t *testing.T) {
 		t.Fatalf("insert pub: %v", err)
 	}
 	svc := publisher.New(publisher.Config{
-		Store:       st,
-		ArchiveBase: t.TempDir(),
-		Logger:      zerolog.New(io.Discard),
+		Archives:     map[string]string{"archive-1": t.TempDir()},
+		Logger:       zerolog.New(io.Discard),
+		WorkSource:   &storeWorkSource{st: st},
+		ResultSink:   &storeResultSink{st: st},
+		Checkpointer: &storeCheckpointer{st: st},
 	})
 	if _, err := svc.Tick(ctx); err != nil {
 		t.Fatalf("Tick: %v", err)
@@ -177,5 +190,128 @@ func TestPublisher_FailureMissingSource(t *testing.T) {
 	}
 	if got.FailureReason == "" {
 		t.Errorf("failure_reason empty")
+	}
+}
+
+// Test-only control-plane adapters. The production adapter lives in the runs
+// package; the publisher itself has no store dependency.
+type storeWorkSource struct{ st *store.Store }
+
+func (s *storeWorkSource) Next(ctx context.Context) (*publication.Assignment, error) {
+	pending, err := s.st.Publications().ListPending(ctx, 1)
+	if err != nil || len(pending) == 0 {
+		return nil, err
+	}
+	p := pending[0]
+	attempt, won, err := s.st.Publications().Claim(ctx, store.ClaimRequest{PublicationID: p.PublicationID, At: time.Now().UTC()})
+	if err != nil || !won {
+		return nil, err
+	}
+	art, err := s.st.Artifacts().Get(ctx, p.ArtifactID)
+	if err != nil {
+		return nil, err
+	}
+	return &publication.Assignment{
+		PublicationID: p.PublicationID,
+		AttemptID:     attempt.AttemptID,
+		ClaimToken:    attempt.ClaimToken,
+		SourcePath:    art.Path,
+		ArchiveID:     p.ArchiveID,
+		TargetPath:    p.TargetPath,
+		Mode:          p.PublicationMode,
+		OnExisting:    attempt.OnExisting,
+	}, nil
+}
+
+type storeCheckpointer struct{ st *store.Store }
+
+func (c *storeCheckpointer) Checkpoint(ctx context.Context, assignment publication.Assignment, stagingIdentity string) error {
+	return c.st.Publications().RecordStagedIdentity(ctx, assignment.AttemptID, assignment.ClaimToken, stagingIdentity)
+}
+
+type storeResultSink struct{ st *store.Store }
+
+func (s *storeResultSink) Submit(ctx context.Context, result publication.Result) error {
+	return s.st.Publications().CompleteAttempt(ctx, store.CompletionRequest{
+		AttemptID:              result.AttemptID,
+		ClaimToken:             result.ClaimToken,
+		Success:                result.Success,
+		FailureStage:           result.FailureStage,
+		FailureReason:          result.FailureReason,
+		VerificationOutcome:    result.VerificationOutcome,
+		SourceIdentity:         result.SourceIdentity,
+		TargetIdentity:         result.TargetIdentity,
+		PreviousTargetMetadata: result.PreviousTargetMetadata,
+		NewTargetMetadata:      result.NewTargetMetadata,
+		DownstreamRefs:         result.DownstreamRefs,
+		At:                     time.Now().UTC(),
+	})
+}
+
+type staticAssignments struct {
+	assignments []publication.Assignment
+}
+
+func (s *staticAssignments) Next(context.Context) (*publication.Assignment, error) {
+	if len(s.assignments) == 0 {
+		return nil, nil
+	}
+	a := s.assignments[0]
+	s.assignments = s.assignments[1:]
+	return &a, nil
+}
+
+type captureResults struct{ results []publication.Result }
+
+func (c *captureResults) Submit(_ context.Context, r publication.Result) error {
+	c.results = append(c.results, r)
+	return nil
+}
+
+func TestPublisher_ResolvesEachArchiveID(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.txt")
+	if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rootA := filepath.Join(dir, "archive-a")
+	rootB := filepath.Join(dir, "archive-b")
+	source := &staticAssignments{assignments: []publication.Assignment{
+		{PublicationID: "pub-a", SourcePath: src, ArchiveID: "a", TargetPath: "nested/a.txt", Mode: "copy", OnExisting: "verify"},
+		{PublicationID: "pub-b", SourcePath: src, ArchiveID: "b", TargetPath: "nested/b.txt", Mode: "copy", OnExisting: "verify"},
+	}}
+	sink := &captureResults{}
+	svc := publisher.New(publisher.Config{
+		Archives:   map[string]string{"a": rootA, "b": rootB},
+		Logger:     zerolog.New(io.Discard),
+		WorkSource: source,
+		ResultSink: sink,
+	})
+	n, err := svc.Tick(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 || len(sink.results) != 2 {
+		t.Fatalf("processed=%d results=%d", n, len(sink.results))
+	}
+	for _, p := range []string{filepath.Join(rootA, "nested/a.txt"), filepath.Join(rootB, "nested/b.txt")} {
+		if b, err := os.ReadFile(p); err != nil || string(b) != "payload" {
+			t.Fatalf("%s = %q err=%v", p, b, err)
+		}
+	}
+	for _, r := range sink.results {
+		if !r.Success {
+			t.Errorf("result = %+v", r)
+		}
+	}
+}
+
+func TestPublisher_PackageHasNoStoreDependency(t *testing.T) {
+	out, err := exec.Command("go", "list", "-f", "{{join .Imports \"\\n\"}}", ".").Output()
+	if err != nil {
+		t.Fatalf("go list: %v", err)
+	}
+	if strings.Contains(string(out), "/internal/store") {
+		t.Fatalf("publisher imports control-plane store:\n%s", out)
 	}
 }

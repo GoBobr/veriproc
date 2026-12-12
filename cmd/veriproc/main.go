@@ -10,6 +10,7 @@
 //	run get         GET    /api/v1/runs/{id}
 //	run list        GET    /api/v1/runs
 //	run jobs        GET    /api/v1/runs/{id}/jobs
+//	run republish   POST   /api/v1/runs/{id}/republish
 //	artifact list   GET    /api/v1/runs/{id}/artifacts
 //	logs            GET    /api/v1/runs/{id}/logs
 //	cancel          POST   /api/v1/runs/{id}/cancel
@@ -95,15 +96,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	cmd, sub, tail := dispatch(rest)
 	stdin, ttyOverride := stdinRun()
 	c := &client{
-		baseURL:    cfg.APIURL,
-		token:      cfg.Token,
-		http:       &http.Client{Timeout: cfg.Timeout},
-		out:        cfg.Output,
-		stdout:     stdout,
-		stderr:     stderr,
-		stdin:      stdin,
+		baseURL:     cfg.APIURL,
+		token:       cfg.Token,
+		http:        &http.Client{Timeout: cfg.Timeout},
+		out:         cfg.Output,
+		stdout:      stdout,
+		stderr:      stderr,
+		stdin:       stdin,
 		ttyOverride: ttyOverride,
-		followAll:  !isTerminalWriter(stdout),
+		followAll:   !isTerminalWriter(stdout),
 	}
 
 	switch cmd {
@@ -936,6 +937,8 @@ func (c *client) cmdRun(sub string, args []string) int {
 		}
 		c.renderList(raw, m, []string{"job_id", "executor_type", "scheduler_native_state", "execution_node", "submitted_at"})
 		return ExitOK
+	case "republish":
+		return c.cmdRepublish(args)
 	case "delete":
 		fs := flag.NewFlagSet("run delete", flag.ContinueOnError)
 		fs.SetOutput(c.stderr)
@@ -961,9 +964,114 @@ func (c *client) cmdRun(sub string, args []string) int {
 		}
 		return c.cmdDelete("run", paths, rest, *dryRun, *force, *quiet, *cascade)
 	default:
-		fmt.Fprintln(c.stderr, "veriproc run {get|list|jobs|delete}")
+		fmt.Fprintln(c.stderr, "veriproc run {get|list|jobs|republish|delete}")
 		return ExitUsage
 	}
+}
+
+type repeatedFlag []string
+
+func (r *repeatedFlag) String() string { return strings.Join(*r, ",") }
+func (r *repeatedFlag) Set(v string) error {
+	*r = append(*r, v)
+	return nil
+}
+
+func (c *client) cmdRepublish(args []string) int {
+	fs := flag.NewFlagSet("run republish", flag.ContinueOnError)
+	fs.SetOutput(c.stderr)
+	var publications repeatedFlag
+	fs.Var(&publications, "publication", "publication ID to republish (repeatable; default all)")
+	onExisting := fs.String("on-existing", "", "existing-target policy: verify, overwrite, or skip")
+	force := fs.Bool("force", false, "override the downstream-input overwrite guard (requires --reason)")
+	reason := fs.String("reason", "", "operator reason for this publication request")
+	yes := fs.Bool("yes", false, "skip the overwrite confirmation prompt")
+	if err := fs.Parse(normalizeRepublishArgs(args)); err != nil {
+		return ExitUsage
+	}
+	rest := fs.Args()
+	if len(rest) != 1 {
+		fmt.Fprintln(c.stderr, "veriproc run republish [--publication ID]... [--on-existing verify|overwrite|skip] [--force --reason TEXT] [--yes] TASK_ID/rN")
+		return ExitUsage
+	}
+	effectivePolicy := strings.ToLower(strings.TrimSpace(*onExisting))
+	switch effectivePolicy {
+	case "", "verify", "overwrite", "skip":
+	default:
+		fmt.Fprintf(c.stderr, "veriproc run republish: unsupported --on-existing %q\n", *onExisting)
+		return ExitUsage
+	}
+	if *force {
+		if strings.TrimSpace(*reason) == "" {
+			fmt.Fprintln(c.stderr, "veriproc run republish: --force requires --reason")
+			return ExitUsage
+		}
+		if effectivePolicy != "" && effectivePolicy != "overwrite" {
+			fmt.Fprintln(c.stderr, "veriproc run republish: --force requires --on-existing overwrite")
+			return ExitUsage
+		}
+	}
+	runID, err := c.resolveRunID(rest[0])
+	if err != nil {
+		return c.reportErr(err)
+	}
+	if effectivePolicy == "overwrite" && !*yes {
+		confirmed, usageErr := c.confirmRepublish(rest[0])
+		if usageErr {
+			return ExitUsage
+		}
+		if !confirmed {
+			return ExitOK
+		}
+	}
+	body := map[string]any{}
+	if len(publications) > 0 {
+		body["publication_ids"] = []string(publications)
+	}
+	if effectivePolicy != "" {
+		body["on_existing"] = effectivePolicy
+	}
+	if *force {
+		body["force"] = true
+	}
+	if strings.TrimSpace(*reason) != "" {
+		body["reason"] = strings.TrimSpace(*reason)
+	}
+	m, raw, err := c.do(http.MethodPost, "/api/v1/runs/"+runID+"/republish", body)
+	if err != nil {
+		return c.reportErr(err)
+	}
+	c.renderResource(raw, m, []string{"run_ref", "state", "internal_state", "finalization_stage", "failure_stage"})
+	if c.out == "table" {
+		items := publicationMaps(m["publications"])
+		if len(items) > 0 {
+			c.renderTable([]string{"publication_id", "state", "on_existing", "attempt_count"}, items, true, nil)
+		}
+	}
+	return ExitOK
+}
+
+func publicationMaps(v any) []map[string]any {
+	items, _ := v.([]any)
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		if m, ok := item.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (c *client) confirmRepublish(target string) (confirmed, usageErr bool) {
+	if c.stdinTTY() {
+		if !c.confirm("republish " + target + " with overwrite? Existing archive targets will be replaced. [y/N] ") {
+			fmt.Fprintln(c.stderr, "veriproc run republish: aborted")
+			return false, false
+		}
+		return true, false
+	}
+	fmt.Fprintln(c.stderr, "veriproc run republish: pass --yes to confirm overwrite (stdin is not a terminal)")
+	return false, true
 }
 
 // --- subcommand: clean / delete --------------------------------------------
@@ -1237,7 +1345,8 @@ func (c *client) cmdClean(args []string) int {
 	if *station != "" {
 		body["station_id"] = *station
 	}
-	if *before != "" {		if _, err := policy.ParseWindowTimestamp(*before); err != nil {
+	if *before != "" {
+		if _, err := policy.ParseWindowTimestamp(*before); err != nil {
 			fmt.Fprintln(c.stderr, "veriproc clean: invalid --before: "+err.Error())
 			return ExitValidation
 		}
@@ -2366,6 +2475,7 @@ Commands:
   run  get      TASK_ID/rN
   run  list     [--task TASK_ID] [--station STATION_ID] [--state S]
   run  jobs     TASK_ID/rN
+  run  republish [--publication PUB_ID]... [--on-existing verify|overwrite|skip] [--force --reason TEXT] [--yes] TASK_ID/rN
   run  delete   [--dry-run] [--force] [--cascade] [--quiet] TASK_ID/rN [TASK_ID/rN...]
   artifact list --run TASK_ID/rN [--type LOGICAL]
   logs          TASK_ID/rN
@@ -2396,6 +2506,15 @@ Users flags (access-profile management, local file only — no API call):
   $VERIPROC_TOKEN) to be an operator entry in that same profile file;
   the minted token is printed exactly once by "users add".
 
+Publication flags:
+  --publication PUB_ID
+                publication to republish (repeatable; default: all)
+  --on-existing verify|overwrite|skip
+                existing archive target policy (default: publication's current policy)
+  --yes       overwrite without the interactive confirmation prompt
+  --force     allow overwriting a target already consumed as downstream input
+                (requires --on-existing overwrite and --reason)
+
 Delete/clean flags:
   --dry-run   show what would be deleted, then exit without deleting
   --force     skip the interactive confirmation prompt
@@ -2417,4 +2536,32 @@ Environment: VERIPROC_API_URL, VERIPROC_TOKEN, VERIPROC_OUTPUT, VERIPROC_TIMEOUT
 VERIPROC_ACCESS_PROFILE (users subcommands).
 Exit codes follow Spec §6.10 (0 ok, 2 usage, 3 validation, 4 not_found,
 5 conflict, 6 auth, 7 unavailable, 8 indeterminate).`)
+}
+
+// normalizeRepublishArgs lets a task/rN locator precede or follow flags,
+// matching operator expectations while Go's flag package stops at the first
+// positional argument.
+func normalizeRepublishArgs(args []string) []string {
+	flags := make([]string, 0, len(args))
+	positional := make([]string, 0, 1)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			positional = append(positional, a)
+			continue
+		}
+		flags = append(flags, a)
+		name := a
+		if idx := strings.IndexByte(name, '='); idx >= 0 {
+			continue
+		}
+		switch name {
+		case "--publication", "-publication", "--on-existing", "-on-existing", "--reason", "-reason":
+			if i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		}
+	}
+	return append(flags, positional...)
 }

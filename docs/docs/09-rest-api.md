@@ -37,6 +37,7 @@ operator console are both clients of this API. This page is the endpoint referen
 | GET | `/api/v1/runs/{run_id}` | Get a run. |
 | POST | `/api/v1/runs/{run_id}/cancel` | Request cancellation. |
 | POST | `/api/v1/runs/{run_id}/promote` | Promote a duplicate to canonical. |
+| POST | `/api/v1/runs/{run_id}/republish` | Enqueue publication retry for validated outputs (returns `202`). |
 | GET | `/api/v1/runs/{run_id}/jobs` | List a run's jobs. |
 | GET | `/api/v1/runs/{run_id}/artifacts` | List a run's artifacts. |
 | GET | `/api/v1/runs/{run_id}/logs` | List a run's log artifacts. |
@@ -174,7 +175,66 @@ POST /api/v1/tasks/{task_id}/retry
 
 Creates a new run (`r<N+1>`) for the task. See [Operations §11.3](11-operations.md).
 
-## 9.7 Maintenance clean
+## 9.7 Republication
+
+### Enqueue publication retry
+
+```
+POST /api/v1/runs/{run_id}/republish
+Content-Type: application/json
+
+{
+  "publication_ids": ["pub-…"],
+  "on_existing": "verify | overwrite | skip",
+  "force": false,
+  "reason": "operator explanation"
+}
+```
+
+All body fields are optional; omitting `publication_ids` selects all validated
+publications of the run. `force` requires a non-empty reason and an effective
+`overwrite` policy. `publication_ids`, eligibility, source artifacts, and live
+claims are validated before any effect. Unknown IDs, runs without validated
+outputs, and a currently `publishing` selection are rejected without enqueueing
+work.
+
+Successful requests return **`202 Accepted`**:
+
+```json
+{
+  "run_id": "run-…",
+  "run_ref": "TASK_ID/r0",
+  "state": "finalizing",
+  "internal_state": "finalizing",
+  "finalization_stage": "publication",
+  "failure_stage": "publication",
+  "accepted": true,
+  "publications": [
+    {
+      "publication_id": "pub-…",
+      "state": "pending",
+      "on_existing": "overwrite",
+      "attempt_count": 2
+    }
+  ]
+}
+```
+
+The accepted response does **not** claim completion; the worker performs the
+copy later. On success of a publication-blocked run, the control plane resumes
+finalization, creates downstream tasks exactly once, and clears the active
+failure marker. Republication of a `complete` run is side-effect bounded to its
+publication targets and never allocates a run/task/fingerprint/downstream
+record.
+
+Run and artifact representations expose `finalization_stage`, `failure_stage`,
+the effective `on_existing` policy, attempt count/timestamps, verification
+outcome, previous/replacement metadata, and latest-attempt details. Verification
+outcomes distinguish `verified`, `verified_recorded`, `mismatch`, `unverified`
+(same-size independent files), and `skipped_existing`; no checksum or full
+content read is implied.
+
+## 9.8 Maintenance clean
 
 ```http
 POST /api/v1/maintenance/clean
@@ -187,7 +247,7 @@ POST /api/v1/maintenance/clean
 
 Returns a report of what was (or would be) deleted.
 
-## 9.8 Error envelope
+## 9.9 Error envelope
 
 All error responses use a normalized envelope:
 
@@ -209,7 +269,7 @@ All error responses use a normalized envelope:
 
 These map onto the CLI exit codes in [CLI §8.15](08-cli.md).
 
-## 9.9 Authentication & authorization
+## 9.10 Authentication & authorization
 
 When authentication is configured (an access profile or `VERIPROC_AUTH_TOKENS`), send a
 bearer token:
@@ -259,7 +319,7 @@ None of these responses echo the presented token.
 When authentication is not configured, the API is open (suitable only for trusted local
 deployments).
 
-## 9.10 Middleware chain
+## 9.11 Middleware chain
 
 Every request passes through correlation-ID injection, request logging, panic recovery,
 authentication, and quota enforcement before reaching a handler — so logs, auth, and rate

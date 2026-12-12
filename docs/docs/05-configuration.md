@@ -145,6 +145,7 @@ definitions: { … }                     # arbitrary context injected into stati
 execution_env: { … }                   # extra env vars exported to jobs
 facility:    { … }                     # facility metadata (key/value)
 rolling_archives: { … }                # named archive roots
+publisher:       { workers: 1 }         # async publication worker count
 product_categories: [ … ]              # ordered input search lists
 executor:    { … }                     # executor registry
 generators:  { … }                     # job-order / working-root generator identity
@@ -387,6 +388,18 @@ rolling_archives:
     path: sandbox/rolling-archives/prods
     retention: keep-fixtures
     mode: read_write
+```
+
+### Publication worker concurrency
+
+`publisher.workers` bounds the number of concurrent asynchronous publication
+workers (default `1`). It is independent of the dispatcher: increasing it only
+allows more archive copies to run concurrently; finalization still waits for
+all required publications before routing downstream.
+
+```yaml
+publisher:
+  workers: 2
 ```
 
 ## 5.14 `product_categories` — input search lists

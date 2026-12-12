@@ -49,7 +49,12 @@ flowchart TB
 - **`veriprocd`** is one instance of the control plane. It exposes the REST API and runs
   three background loops: the **dispatcher** (admit → dispatch → poll → finalize), the
   **publisher** (push validated outputs to rolling archives), and the **reconciler**
-  (recover stale runs).
+  (recover stale runs). Only the control plane accesses the instance database. Publication
+  intents and attempts are durable rows; the publisher receives claimed assignments and
+  returns observed results through narrow interfaces. It is an in-process data-plane
+  worker today, with a transport boundary that can be replaced by an API-backed agent.
+  Finalization never copies publication bytes, and a slow archive copy cannot block the
+  dispatcher or API.
 - **`veriproc-console`** is an independent gateway. One console can front *several*
   upstream `veriprocd` instances. It keeps its own small SQLite database for console
   tokens, audit, and UI state, and serves the pre-built web bundle.
@@ -117,10 +122,11 @@ responsibility so you can navigate the source.
 | `internal/runs` | Core orchestration: prepare, dispatch, poll, finalize, cancel, promote, retry, downstream routing, and the dispatcher loop |
 | `internal/groups` | Split-group (fan-out/fan-in) coordination and aggregation |
 | `internal/executor` | Executor interface and implementations: `stub`, `local`, `slurm-native`, `slurm-docker`; registry |
-| `internal/publisher` | Asynchronous publication of validated outputs to rolling archives |
+| `internal/publication` | Transport-neutral assignment/result executor for worker processes (no store or HTTP dependency) |
+| `internal/publisher` | Bounded publication worker; resolves each record's archive independently and has no store dependency |
 | `internal/reconciler` | Periodic recovery of stale runs using executor exit markers |
 | `internal/cleaner` | Deletion of tasks/runs with working-root cleanup; filtered maintenance clean |
-| `internal/fileops` | Safe artifact publication primitives (atomic copy/move, symlink, directory copy) |
+| `internal/fileops` | Metadata-identity verification and staged publication primitives (atomic copy/move, symlink, directory replacement) |
 | `internal/canonjson` | Deterministic, key-sorted JSON used for fingerprint hashing |
 | `internal/auth` | Bearer-token authentication, `viewer`/`operator` roles, per-principal quotas |
 | `internal/health` | Liveness/readiness aggregation for probes |
@@ -212,13 +218,21 @@ stateDiagram-v2
 flowchart TD
   A[Scheduler reports terminal success] --> B[Validate mandatory outputs in working_root/output]
   B --> C{Validation passed?}
-  C -- No --> D[Run failed]
-  C -- Yes --> E{Station output publish policy?}
-  E -- No --> H[Record artifacts]
-  E -- Yes --> F[Resolve rolling archive target by ID]
-  F --> G[Publish output idempotently]
-  G --> H[Record artifacts and publication metadata]
-  H --> I[Evaluate task-out.yaml or default downstream routing]
+  C -- No --> D[Run failed with failure_stage=validation]
+  C -- Yes --> E[Persist output artifacts and pending publication intents]
+  E --> F{Required publications?}
+  F -- No --> J[Advance finalization: routing]
+  F -- Yes --> G[Async publication worker claims one intent]
+  G --> H[Apply verify/overwrite/skip to target]
+  H --> I{All publications terminal?}
+  I -- Pending --> G
+  I -- Failed --> K[Run remains finalizing with failure_stage=publication]
+  I -- Published --> J
+  J --> L[Evaluate task-out.yaml or default downstream routing]
+  L --> M[Completion transaction: downstream tasks exactly once]
+  M --> N[Run complete]
+  K --> O[Operator/API may enqueue republish]
+  O --> G
 ```
 
 ### Simple linear downstream routing (§2.13.4)

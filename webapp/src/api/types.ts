@@ -127,6 +127,75 @@ export interface PreviewResponse {
   reason?: string;
 }
 
+export type OnExistingPolicy = "verify" | "overwrite" | "skip";
+
+export interface PublicationAttempt {
+  attempt_id: string;
+  attempt_number?: number;
+  state?: string;
+  verification_outcome?: string;
+  previous_target_metadata?: unknown;
+  new_target_metadata?: unknown;
+}
+
+export interface Publication {
+  publication_id: string;
+  archive_id?: string;
+  target_path?: string;
+  publication_mode?: string;
+  publication_state: string;
+  on_existing?: OnExistingPolicy | string;
+  attempt_count?: number;
+  failure_stage?: string;
+  failure_reason?: string;
+  verification_outcome?: string;
+  previous_target_metadata?: unknown;
+  latest_attempt?: PublicationAttempt;
+}
+
+export interface Artifact {
+  artifact_id: string;
+  logical_type: string;
+  file_type?: string;
+  availability?: string;
+  validation_status?: string;
+  publication_summary?: {
+    publications: Publication[];
+    published_count?: number;
+    pending_count?: number;
+    failed_count?: number;
+  };
+}
+
+export interface RunArtifactsResponse {
+  items: Artifact[] | null;
+}
+
+export interface RepublishRequest {
+  publication_ids?: string[];
+  on_existing?: OnExistingPolicy;
+  force?: boolean;
+  reason?: string;
+}
+
+export interface RepublishedPublication {
+  publication_id: string;
+  state: string;
+  on_existing?: string;
+  attempt_count?: number;
+}
+
+export interface RepublishResponse {
+  run_id?: string;
+  run_ref?: string;
+  state?: string;
+  internal_state?: string;
+  finalization_stage?: string;
+  failure_stage?: string;
+  accepted?: boolean;
+  publications: RepublishedPublication[];
+}
+
 // --- Station activity view types ---
 
 export interface StationRun {

@@ -50,6 +50,7 @@ type Config struct {
 	Facility          map[string]string         `yaml:"facility"`
 	RollingArchives   map[string]RollingArchive `yaml:"rolling_archives"`
 	ProductCategories []ProductCategory         `yaml:"product_categories"`
+	Publisher         PublisherConfig           `yaml:"publisher"`
 	Executor          ExecutorConfig            `yaml:"executor"`
 	Generators        map[string]Generator      `yaml:"generators"`
 }
@@ -65,6 +66,12 @@ type RollingArchive struct {
 type ProductCategory struct {
 	Name    string   `yaml:"name"`
 	Folders []string `yaml:"folders"`
+}
+
+// PublisherConfig controls the asynchronous publication data plane.
+type PublisherConfig struct {
+	// Workers is the number of concurrent publication copy workers.
+	Workers int `yaml:"workers"`
 }
 
 // ExecutorConfig configures the executor backend(s) available at this instance.
@@ -302,6 +309,9 @@ func Defaults() Config {
 		},
 		Naming:    policy.DefaultNaming(),
 		Integrity: policy.DefaultIntegrity(),
+		Publisher: PublisherConfig{
+			Workers: 1,
+		},
 	}
 }
 
@@ -482,6 +492,12 @@ func (c *Config) Validate() error {
 	}
 	c.Naming = c.Naming.WithDefaults()
 	c.Integrity = c.Integrity.WithDefaults()
+	if c.Publisher.Workers < 0 {
+		return errors.New("config: publisher.workers must be non-negative")
+	}
+	if c.Publisher.Workers == 0 {
+		c.Publisher.Workers = 1
+	}
 	switch c.Naming.TaskIDTimestamp {
 	case policy.TaskIDTimestampCreation, policy.TaskIDTimestampStart:
 		// valid

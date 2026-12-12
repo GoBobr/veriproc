@@ -1,7 +1,6 @@
-// Package publisher implements rolling-archive publication for regular-file
-// and directory artifacts.
-//
-// Spec references: §2.5.6, §4.3.12, §4.6.6, §5.5.6.
+// Package publisher implements a bounded, store-independent publication
+// worker. Control-plane state (claims, attempts, run lifecycle) is supplied
+// through narrow interfaces and is owned by the caller.
 package publisher
 
 import (
@@ -9,32 +8,42 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
 
-	"github.com/gobobr/veriproc/internal/fileops"
-	"github.com/gobobr/veriproc/internal/store"
+	"github.com/gobobr/veriproc/internal/publication"
 )
 
-// Service publishes pending publications into the configured archive base directory.
+// Config configures a Service.
+type Config struct {
+	// Archives maps archive IDs from publication records to local roots.
+	Archives map[string]string
+	// ArchiveBase is a legacy single-root fallback when Archives has no entry.
+	ArchiveBase  string
+	Workers      int
+	Clock        func() time.Time
+	Logger       zerolog.Logger
+	Interval     time.Duration
+	BatchSize    int // retained for compatibility; worker sources control claims
+	WorkSource   publication.WorkSource
+	ResultSink   publication.ResultSink
+	Checkpointer publication.Checkpointer
+}
+
+// Service executes publication assignments. It never accesses the store.
 type Service struct {
-	store       *store.Store
+	archives    map[string]string
 	archiveBase string
 	clock       func() time.Time
 	log         zerolog.Logger
 	interval    time.Duration
-	batchSize   int
-}
-
-// Config configures a publisher Service.
-type Config struct {
-	Store       *store.Store
-	ArchiveBase string // root directory under which archive files are written
-	Clock       func() time.Time
-	Logger      zerolog.Logger
-	Interval    time.Duration // poll interval; default 5s
-	BatchSize   int           // max publications per tick; default 25
+	workers     int
+	source      publication.WorkSource
+	sink        publication.ResultSink
+	checkpoint  publication.Checkpointer
 }
 
 // New constructs a Service.
@@ -45,69 +54,151 @@ func New(cfg Config) *Service {
 	if cfg.Interval <= 0 {
 		cfg.Interval = 5 * time.Second
 	}
-	if cfg.BatchSize <= 0 {
-		cfg.BatchSize = 25
+	if cfg.Workers <= 0 {
+		cfg.Workers = 1
+	}
+	archives := make(map[string]string, len(cfg.Archives))
+	for id, root := range cfg.Archives {
+		archives[id] = root
 	}
 	return &Service{
-		store:       cfg.Store,
+		archives:    archives,
 		archiveBase: cfg.ArchiveBase,
 		clock:       cfg.Clock,
 		log:         cfg.Logger,
 		interval:    cfg.Interval,
-		batchSize:   cfg.BatchSize,
+		workers:     cfg.Workers,
+		source:      cfg.WorkSource,
+		sink:        cfg.ResultSink,
+		checkpoint:  cfg.Checkpointer,
 	}
 }
 
-// Run blocks until ctx is cancelled, periodically calling Tick.
+// Run blocks until ctx is cancelled, processing assignments through a bounded
+// worker pool. No byte-copy operation runs on the control-plane dispatcher.
 func (s *Service) Run(ctx context.Context) error {
-	t := time.NewTicker(s.interval)
-	defer t.Stop()
+	var wg sync.WaitGroup
+	for i := 0; i < s.workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.workerLoop(ctx)
+		}()
+	}
+	<-ctx.Done()
+	wg.Wait()
+	return ctx.Err()
+}
+
+func (s *Service) workerLoop(ctx context.Context) {
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-t.C:
-			if _, err := s.Tick(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				s.log.Warn().Err(err).Msg("publisher tick failed")
-			}
+		if ctx.Err() != nil {
+			return
 		}
+		assignment, err := s.next(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.log.Warn().Err(err).Msg("publication work source failed")
+			s.wait(ctx)
+			continue
+		}
+		if assignment == nil {
+			s.wait(ctx)
+			continue
+		}
+		s.executeAssignment(ctx, *assignment)
 	}
 }
 
-// Tick processes one batch of pending publications. Returns the number of
-// publications that were transitioned to a terminal state (published or
-// failed).
-func (s *Service) Tick(ctx context.Context) (int, error) {
-	pending, err := s.store.Publications().ListPending(ctx, s.batchSize)
-	if err != nil {
-		return 0, err
+func (s *Service) wait(ctx context.Context) {
+	t := time.NewTimer(s.interval)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
 	}
+}
+
+// Tick drains currently available assignments sequentially and returns the
+// number processed. It is useful for embedders/tests that do not run Run.
+func (s *Service) Tick(ctx context.Context) (int, error) {
 	processed := 0
-	for _, p := range pending {
+	for {
 		if err := ctx.Err(); err != nil {
 			return processed, err
 		}
-		if err := s.publishOne(ctx, p); err != nil {
-			s.log.Warn().Err(err).Str("publication_id", p.PublicationID).Msg("publication failed")
-			_ = s.store.Publications().MarkFailed(ctx, p.PublicationID, err.Error())
+		assignment, err := s.next(ctx)
+		if err != nil {
+			return processed, err
 		}
+		if assignment == nil {
+			return processed, nil
+		}
+		s.executeAssignment(ctx, *assignment)
 		processed++
 	}
-	return processed, nil
 }
 
-func (s *Service) publishOne(ctx context.Context, p *store.PublicationRecord) error {
-	art, err := s.store.Artifacts().Get(ctx, p.ArtifactID)
+func (s *Service) next(ctx context.Context) (*publication.Assignment, error) {
+	if s.source == nil {
+		return nil, nil
+	}
+	return s.source.Next(ctx)
+}
+
+func (s *Service) executeAssignment(ctx context.Context, assignment publication.Assignment) {
+	target, err := s.resolveTarget(assignment.ArchiveID, assignment.TargetPath)
 	if err != nil {
-		return fmt.Errorf("load artifact: %w", err)
+		s.submit(ctx, publication.Result{
+			PublicationID:       assignment.PublicationID,
+			AttemptID:           assignment.AttemptID,
+			ClaimToken:          assignment.ClaimToken,
+			Success:             false,
+			FailureStage:        "configuration",
+			FailureReason:       err.Error(),
+			VerificationOutcome: "unverified",
+			DownstreamRefs:      assignment.DownstreamRefs,
+		})
+		return
 	}
-	if art.Path == "" {
-		return errors.New("source artifact has no path")
+	assignment.Target = target
+	result := publication.Execute(ctx, assignment, s.checkpoint)
+	s.submit(ctx, result)
+}
+
+func (s *Service) submit(ctx context.Context, result publication.Result) {
+	if s.sink == nil {
+		return
 	}
-	dst := filepath.Join(s.archiveBase, p.TargetPath)
-	if err := fileops.PublishObject(art.Path, dst, p.PublicationMode); err != nil {
-		return err
+	if err := s.sink.Submit(ctx, result); err != nil {
+		s.log.Warn().Err(err).
+			Str("publication_id", result.PublicationID).
+			Str("attempt_id", result.AttemptID).
+			Msg("publication result submission failed")
 	}
-	now := s.clock().UTC()
-	return s.store.Publications().MarkPublished(ctx, p.PublicationID, now)
+}
+
+func (s *Service) resolveTarget(archiveID, targetPath string) (string, error) {
+	root := s.archives[archiveID]
+	if root == "" {
+		root = s.archiveBase
+	}
+	if root == "" {
+		return "", fmt.Errorf("no archive root configured for archive %q", archiveID)
+	}
+	if targetPath == "" {
+		return "", errors.New("publication target path is empty")
+	}
+	rel := filepath.Clean(filepath.FromSlash(targetPath))
+	if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("publication target path %q escapes archive root", targetPath)
+	}
+	target := filepath.Join(root, rel)
+	check, err := filepath.Rel(root, target)
+	if err != nil || check == ".." || strings.HasPrefix(check, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("publication target path %q escapes archive root", targetPath)
+	}
+	return target, nil
 }
