@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -643,5 +644,290 @@ func TestExpandStationRow_CompletedIntervalToggleNoTerminalAt(t *testing.T) {
 	}
 	if !seen {
 		t.Errorf("completed slot without terminal_at must be kept in interval mode")
+	}
+}
+
+func nonEmptyTaskIDs(row DashboardStationRow) []string {
+	ids := make([]string, 0, len(row.Slots))
+	for _, slot := range row.Slots {
+		if slot.Kind != SlotEmpty {
+			ids = append(ids, slot.TaskID)
+		}
+	}
+	return ids
+}
+
+func requireTaskIDs(t *testing.T, row DashboardStationRow, want []string) {
+	t.Helper()
+	if got := nonEmptyTaskIDs(row); !slices.Equal(got, want) {
+		t.Fatalf("non-empty task order = %v, want %v (slots: %+v)", got, want, row.Slots)
+	}
+}
+
+// TestSummarySlot_TaskCreatedAtRoundTrip verifies the additive timestamp
+// survives the custom wire encoding without changing run/task-only identity.
+func TestSummarySlot_TaskCreatedAtRoundTrip(t *testing.T) {
+	created := time.Date(2026, 5, 28, 9, 30, 0, 0, time.UTC)
+	runJSON, err := json.Marshal(SummarySlot{
+		Kind: "running", RunID: "run-1", TaskID: "task-1", RetryIndex: 2,
+		State: "running", TaskCreatedAt: &created,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run SummarySlot
+	if err := json.Unmarshal(runJSON, &run); err != nil {
+		t.Fatal(err)
+	}
+	if run.TaskOnly || run.RetryIndex != 2 || run.TaskCreatedAt == nil || !run.TaskCreatedAt.Equal(created) {
+		t.Fatalf("decoded run-backed slot = %+v, want retry 2 and task_created_at %s", run, created)
+	}
+
+	taskJSON, err := json.Marshal(taskOnlySlot("queued", "held", "accepted"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(taskJSON, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := wire["task_created_at"]; present {
+		t.Fatalf("zero task_created_at must be omitted from task-only wire: %s", taskJSON)
+	}
+	task := taskOnlySlot("queued", "held", "accepted")
+	task.TaskCreatedAt = &created
+	taskJSON, err = json.Marshal(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodedTask SummarySlot
+	if err := json.Unmarshal(taskJSON, &decodedTask); err != nil {
+		t.Fatal(err)
+	}
+	if !decodedTask.TaskOnly || decodedTask.RunID != "" || decodedTask.TaskCreatedAt == nil || !decodedTask.TaskCreatedAt.Equal(created) {
+		t.Fatalf("decoded task-only slot = %+v, want task identity and timestamp %s", decodedTask, created)
+	}
+}
+
+// TestExpandStationRow_TaskIDOrderIgnoresStatus verifies that task-ID order
+// does not move when the same tasks change status.
+func TestExpandStationRow_TaskIDOrderIgnoresStatus(t *testing.T) {
+	now := time.Date(2026, 5, 28, 12, 0, 0, 0, time.UTC)
+	terminal := now.Add(-time.Second)
+	before := StationSummary{StationID: "STA", Slots: []SummarySlot{
+		{Kind: "running", TaskID: "t2", RetryIndex: 0, State: "running"},
+		{Kind: "completed", TaskID: "t1", RetryIndex: 0, State: "complete", TerminalAt: &terminal},
+		{Kind: "failed", TaskID: "t4", RetryIndex: 0, State: "failed", TerminalAt: &terminal},
+		{Kind: "queued", TaskID: "t3", State: "accepted", TaskOnly: true},
+		{Kind: "completed", TaskID: "t5", RetryIndex: 0, State: "complete", TerminalAt: &terminal},
+	}}
+	after := StationSummary{StationID: "STA", Slots: []SummarySlot{
+		{Kind: "queued", TaskID: "t2", RetryIndex: 0, State: "ready"},
+		{Kind: "failed", TaskID: "t1", RetryIndex: 0, State: "failed", TerminalAt: &terminal},
+		{Kind: "running", TaskID: "t4", RetryIndex: 0, State: "running"},
+		{Kind: "completed", TaskID: "t3", RetryIndex: 0, State: "complete", TerminalAt: &terminal},
+		{Kind: "queued", TaskID: "t5", RetryIndex: 0, State: "ready"},
+	}}
+	want := []string{"t1", "t2", "t3", "t4", "t5"}
+	requireTaskIDs(t, ExpandStationRow(before, nil, "vp1", 12, 30*time.Second, now, false, now.Add(-time.Hour), TaskOrderTaskID), want)
+	requireTaskIDs(t, ExpandStationRow(after, nil, "vp1", 12, 30*time.Second, now, false, now.Add(-time.Hour), TaskOrderTaskID), want)
+}
+
+// TestExpandStationRow_CreatedAtOrderAndRetryStability verifies newest-first
+// task-owned timestamps, task-ID tie-breaks, task-only sorting, and that a
+// retry's later terminal time does not move its task.
+func TestExpandStationRow_CreatedAtOrderAndRetryStability(t *testing.T) {
+	now := time.Date(2026, 5, 28, 12, 0, 0, 0, time.UTC)
+	newTask := now.Add(-time.Hour)
+	middleTask := now.Add(-2 * time.Hour)
+	oldTask := now.Add(-3 * time.Hour)
+	recentRunTerminal := now.Add(-5 * time.Second)
+	summary := StationSummary{StationID: "STA", Slots: []SummarySlot{
+		{Kind: "completed", TaskID: "old-b", RetryIndex: 0, State: "complete", TaskCreatedAt: &oldTask, TerminalAt: &recentRunTerminal},
+		{Kind: "completed", TaskID: "middle", RetryIndex: 0, State: "complete", TaskCreatedAt: &middleTask, TerminalAt: &recentRunTerminal},
+		{Kind: "queued", TaskID: "middle", RetryIndex: 1, State: "ready", TaskCreatedAt: &middleTask, TerminalAt: &recentRunTerminal},
+		{Kind: "running", TaskID: "old-a", RetryIndex: 0, State: "running", TaskCreatedAt: &oldTask},
+		{Kind: "queued", TaskID: "new", State: "accepted", TaskOnly: true, TaskCreatedAt: &newTask},
+	}}
+	row := ExpandStationRow(summary, nil, "vp1", 12, 30*time.Second, now, false, now.Add(-24*time.Hour), TaskOrderCreatedAt)
+	requireTaskIDs(t, row, []string{"new", "middle", "old-a", "old-b"})
+	count := 0
+	for _, slot := range row.Slots {
+		if slot.TaskID == "middle" {
+			count++
+			if slot.RetryIndex == nil || *slot.RetryIndex != 1 {
+				t.Errorf("middle retry_index = %v, want latest retry 1", slot.RetryIndex)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("middle appears %d times, want one deduplicated task box", count)
+	}
+}
+
+// TestExpandStationRow_CreatedAtMissingTimestampsAreDeterministic verifies
+// that missing task timestamps sort last and never borrow run terminal or
+// upstream-order data.
+func TestExpandStationRow_CreatedAtMissingTimestampsAreDeterministic(t *testing.T) {
+	now := time.Date(2026, 5, 28, 12, 0, 0, 0, time.UTC)
+	timestamped := now.Add(-time.Hour)
+	recentTerminal := now.Add(-time.Second)
+	summary := StationSummary{StationID: "STA", Slots: []SummarySlot{
+		{Kind: "failed", TaskID: "z-missing", RetryIndex: 0, State: "failed", TerminalAt: &recentTerminal},
+		{Kind: "failed", TaskID: "timestamped", RetryIndex: 0, State: "failed", TaskCreatedAt: &timestamped, TerminalAt: &recentTerminal},
+		{Kind: "running", TaskID: "a-missing", RetryIndex: 0, State: "running"},
+	}}
+	row := ExpandStationRow(summary, nil, "vp1", 12, 30*time.Second, now, false, now.Add(-24*time.Hour), TaskOrderCreatedAt)
+	requireTaskIDs(t, row, []string{"timestamped", "a-missing", "z-missing"})
+}
+
+// TestExpandStationRow_OrderingModesShareVisibilityAndOverflow verifies the
+// common filter/dedupe/overflow pipeline independently of the ordering mode.
+func TestExpandStationRow_OrderingModesShareVisibilityAndOverflow(t *testing.T) {
+	now := time.Date(2026, 5, 28, 12, 0, 0, 0, time.UTC)
+	terminal := now.Add(-time.Second)
+	agedTerminal := now.Add(-2 * time.Hour)
+	mkSlot := func(kind, taskID string, retry int, ts time.Time) SummarySlot {
+		return SummarySlot{
+			Kind: kind, TaskID: taskID, RetryIndex: retry, State: kind,
+			TaskCreatedAt: &ts, TerminalAt: &terminal,
+		}
+	}
+	aged := mkSlot("completed", "t-aged", 0, now.Add(-2*time.Hour))
+	aged.TerminalAt = &agedTerminal
+	slots := []SummarySlot{
+		mkSlot("failed", "t-hidden", 0, now.Add(-time.Minute)),
+		aged,
+		mkSlot("completed", "t-done", 0, now.Add(-3*time.Hour)),
+		mkSlot("failed", "dup", 0, now.Add(-4*time.Hour)),
+		mkSlot("running", "dup", 1, now.Add(-4*time.Hour)),
+		{Kind: "queued", TaskID: "task-only", State: "accepted", TaskOnly: true, TaskCreatedAt: timePtr(now)},
+	}
+	for i := 0; i < 6; i++ {
+		slots = append(slots, mkSlot("running", fmt.Sprintf("t%02d", i), 0, now.Add(-time.Duration(i+5)*time.Hour)))
+	}
+	hidden := map[HiddenRunKey]struct{}{
+		{InstanceID: "vp1", StationID: "STA", TaskID: "t-hidden", RetryIndex: 0}: {},
+	}
+	for _, tc := range []struct {
+		name       string
+		order      TaskOrder
+		showWindow bool
+	}{
+		{name: "status_grouped", order: TaskOrderStatusGrouped},
+		{name: "task_id", order: TaskOrderTaskID},
+		{name: "created_at", order: TaskOrderCreatedAt},
+		{name: "status_grouped interval", order: TaskOrderStatusGrouped, showWindow: true},
+		{name: "task_id interval", order: TaskOrderTaskID, showWindow: true},
+		{name: "created_at interval", order: TaskOrderCreatedAt, showWindow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := ExpandStationRow(StationSummary{StationID: "STA", Slots: slots}, hidden, "vp1", 4, 30*time.Second, now, tc.showWindow, now.Add(-24*time.Hour), tc.order)
+			ids := nonEmptyTaskIDs(row)
+			if len(row.Slots) != 4 {
+				t.Fatalf("slots = %d, want visible cap 4", len(row.Slots))
+			}
+			if slices.Contains(ids, "t-hidden") {
+				t.Errorf("hidden task remained visible: %v", ids)
+			}
+			if !tc.showWindow && slices.Contains(ids, "t-aged") {
+				t.Errorf("aged-out completed task remained visible: %v", ids)
+			}
+			if tc.showWindow {
+				// Verify interval visibility independently of the visible
+				// cap; an older completed task can sort beyond the cap in
+				// status_grouped while still being retained correctly.
+				full := ExpandStationRow(StationSummary{StationID: "STA", Slots: slots}, hidden, "vp1", 20, 30*time.Second, now, true, now.Add(-24*time.Hour), tc.order)
+				if !slices.Contains(nonEmptyTaskIDs(full), "t-aged") {
+					t.Errorf("completed-in-interval task was filtered out: %v", nonEmptyTaskIDs(full))
+				}
+			}
+			wantOverflow := 5
+			if tc.showWindow {
+				wantOverflow = 6
+			}
+			if len(ids) > 4 {
+				t.Fatalf("visible non-empty boxes = %d, want truncation to 4", len(ids))
+			}
+			// Overflow is total visible tasks beyond the cap, not the number
+			// of non-empty boxes returned after truncation.
+			if row.Overflow != wantOverflow {
+				t.Errorf("overflow = %d, want %d", row.Overflow, wantOverflow)
+			}
+			dupCount := 0
+			for _, id := range ids {
+				if id == "dup" {
+					dupCount++
+				}
+			}
+			if dupCount > 1 {
+				t.Errorf("duplicate retries produced %d boxes, want one", dupCount)
+			}
+		})
+	}
+}
+
+func timePtr(t time.Time) *time.Time { return &t }
+
+// TestExpandStationRow_TaskOnlySurvivesTruncationBySelectedMode verifies that
+// task-only occupants participate in the same ordering key as run-backed
+// occupants in every mode.
+func TestExpandStationRow_TaskOnlySurvivesTruncationBySelectedMode(t *testing.T) {
+	now := time.Date(2026, 5, 28, 12, 0, 0, 0, time.UTC)
+	taskCreated := now.Add(-time.Hour)
+	completedCreated := now.Add(-2 * time.Hour)
+	terminal := now.Add(-time.Second)
+	summary := StationSummary{StationID: "STA", Slots: []SummarySlot{
+		{Kind: "completed", TaskID: "z-complete", RetryIndex: 0, State: "complete", TaskCreatedAt: &completedCreated, TerminalAt: &terminal},
+		{Kind: "queued", TaskID: "a-task-only", State: "accepted", TaskOnly: true, TaskCreatedAt: &taskCreated},
+	}}
+	for _, order := range []TaskOrder{TaskOrderStatusGrouped, TaskOrderTaskID, TaskOrderCreatedAt} {
+		t.Run(string(order), func(t *testing.T) {
+			row := ExpandStationRow(summary, nil, "vp1", 1, 30*time.Second, now, false, now.Add(-time.Hour), order)
+			requireTaskIDs(t, row, []string{"a-task-only"})
+			if row.Overflow != 1 {
+				t.Errorf("overflow = %d, want 1", row.Overflow)
+			}
+		})
+	}
+}
+
+// TestBuildInstanceDashboard_TaskOrderIsConsoleWide verifies one ui.task_order
+// policy is applied to every managed instance, with no per-instance setting.
+func TestBuildInstanceDashboard_TaskOrderIsConsoleWide(t *testing.T) {
+	now := nowForTest()
+	terminal := now.Add(-time.Second)
+	fake1 := &fakeUpstream{summary: StationsSummary{Items: []StationSummary{{
+		StationID: "s1",
+		Slots: []SummarySlot{
+			{Kind: "running", TaskID: "b", RetryIndex: 0, State: "running"},
+			{Kind: "completed", TaskID: "a", RetryIndex: 0, State: "complete", TerminalAt: &terminal},
+		},
+	}}}}
+	fake2 := &fakeUpstream{summary: StationsSummary{Items: []StationSummary{{
+		StationID: "s2",
+		Slots: []SummarySlot{
+			{Kind: "failed", TaskID: "d", RetryIndex: 0, State: "failed", TerminalAt: &terminal},
+			{Kind: "queued", TaskID: "c", RetryIndex: 0, State: "ready"},
+		},
+	}}}}
+	gw, _ := newTestGateway(t, fake1)
+	gw.cfg.UI.TaskOrder = TaskOrderTaskID
+	inst2 := InstanceConfig{ID: "vp2", Title: "VP2", BaseURL: "http://upstream2"}
+	gw.cfg.Instances = append(gw.cfg.Instances, inst2)
+	gw.instances["vp2"] = &upstreamInstance{cfg: inst2, client: fake2}
+
+	for instanceID, want := range map[string][]string{
+		"vp1": {"a", "b"},
+		"vp2": {"c", "d"},
+	} {
+		view := gw.BuildInstanceDashboard(context.Background(), instanceID, now.Add(-time.Hour), false)
+		if view.Status != "ok" {
+			t.Fatalf("%s dashboard status = %s, error = %s", instanceID, view.Status, view.Error)
+		}
+		if len(view.Stations) != 1 {
+			t.Fatalf("%s stations = %d, want 1", instanceID, len(view.Stations))
+		}
+		requireTaskIDs(t, view.Stations[0], want)
 	}
 }

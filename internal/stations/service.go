@@ -38,10 +38,13 @@ type Slot struct {
 	// RetryIndex is nil for task-only occupants. A non-nil pointer is used for
 	// every run-backed slot, including r0, so JSON presence is an unambiguous
 	// run-identity discriminator.
-	RetryIndex *int       `json:"retry_index,omitempty"`
-	TaskID     string     `json:"task_id,omitempty"`
-	State      string     `json:"state,omitempty"`
-	TerminalAt *time.Time `json:"terminal_at,omitempty"`
+	RetryIndex *int   `json:"retry_index,omitempty"`
+	TaskID     string `json:"task_id,omitempty"`
+	State      string `json:"state,omitempty"`
+	// TaskCreatedAt is the owning task's creation time, not the current
+	// run's creation time. It is identical across retries of one task.
+	TaskCreatedAt *time.Time `json:"task_created_at,omitempty"`
+	TerminalAt    *time.Time `json:"terminal_at,omitempty"`
 }
 
 type StationView struct {
@@ -309,7 +312,7 @@ func (s *Service) summaryForStation(ctx context.Context, base StationView, since
 	if slotCap <= 0 {
 		slotCap = 12
 	}
-	runsPage, err := s.store.Runs().List(ctx, store.RunListFilter{StationID: base.StationID, Limit: 200})
+	runs, err := s.store.Runs().ListForStationSummary(ctx, base.StationID, 200)
 	if err != nil {
 		return base, err
 	}
@@ -326,11 +329,11 @@ func (s *Service) summaryForStation(ctx context.Context, base StationView, since
 	// Completed slots are never excluded by age: visibility pruning for
 	// display is owned by the console gateway.
 
-	running := make([]*store.RunRecord, 0)
-	completed := make([]*store.RunRecord, 0)
-	queued := make([]*store.RunRecord, 0)
-	failed := make([]*store.RunRecord, 0)
-	for _, r := range runsPage.Items {
+	running := make([]*store.RunSummaryRecord, 0)
+	completed := make([]*store.RunSummaryRecord, 0)
+	queued := make([]*store.RunSummaryRecord, 0)
+	failed := make([]*store.RunSummaryRecord, 0)
+	for _, r := range runs {
 		switch r.State {
 		case "running", "finalizing":
 			running = append(running, r)
@@ -364,13 +367,20 @@ func (s *Service) summaryForStation(ctx context.Context, base StationView, since
 	base.LastRefresh = now
 
 	slots := make([]Slot, 0, slotCap)
-	appendSlots := func(kind string, in []*store.RunRecord) {
+	appendSlots := func(kind string, in []*store.RunSummaryRecord) {
 		for _, r := range in {
 			if len(slots) >= slotCap {
 				return
 			}
 			retryIndex := r.RetryIndex
-			slot := Slot{Kind: kind, RunID: r.RunID, TaskID: r.TaskID, RetryIndex: &retryIndex, State: r.State}
+			slot := Slot{
+				Kind:          kind,
+				RunID:         r.RunID,
+				TaskID:        r.TaskID,
+				RetryIndex:    &retryIndex,
+				State:         r.State,
+				TaskCreatedAt: r.TaskCreatedAt,
+			}
 			if r.TerminalAt.Valid {
 				tm := r.TerminalAt.Time.UTC()
 				slot.TerminalAt = &tm
@@ -383,11 +393,16 @@ func (s *Service) summaryForStation(ctx context.Context, base StationView, since
 			if len(slots) >= slotCap {
 				return
 			}
-			slots = append(slots, Slot{
+			slot := Slot{
 				Kind:   "queued",
 				TaskID: t.TaskID,
 				State:  "accepted",
-			})
+			}
+			if !t.CreatedAt.IsZero() {
+				tm := t.CreatedAt.UTC()
+				slot.TaskCreatedAt = &tm
+			}
+			slots = append(slots, slot)
 		}
 	}
 	// Current queued/active work and actionable failures come before

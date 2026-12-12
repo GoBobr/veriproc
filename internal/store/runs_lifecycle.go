@@ -19,17 +19,75 @@ const runScanCols = `run_id, task_id, station_revision_id, retry_index, working_
 
 func scanRun(s scanner) (*RunRecord, error) {
 	var r RunRecord
-	if err := s.Scan(
+	if err := scanRunInto(s, &r); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// scanRunInto scans the canonical run projection. Optional extra destinations
+// support narrow read projections that append task-owned columns without
+// changing RunRecord's persisted shape.
+func scanRunInto(s scanner, r *RunRecord, extra ...any) error {
+	dest := []any{
 		&r.RunID, &r.TaskID, &r.StationRevisionID, &r.RetryIndex, &r.WorkingRoot,
 		&r.State, &r.Canonicality,
 		&r.ProcessingFingerprint, &r.FailureReason,
 		&r.CreatedAt, &r.PreparedAt, &r.DispatchedAt, &r.StartedAt, &r.TerminalAt,
 		&r.CancellationRequestedAt, &r.ReconciliationStartedAt,
-	); err != nil {
-		return nil, err
+	}
+	dest = append(dest, extra...)
+	if err := s.Scan(dest...); err != nil {
+		return err
 	}
 	r.CreatedAt = r.CreatedAt.UTC()
-	return &r, nil
+	return nil
+}
+
+// RunSummaryRecord is a run plus its owning task's creation timestamp. The
+// task timestamp is read-only projection data; RunRecord persistence is
+// unchanged.
+type RunSummaryRecord struct {
+	*RunRecord
+	TaskCreatedAt *time.Time
+}
+
+// ListForStationSummary returns the same run set as the station-summary run
+// list, with the owning task's created_at projected in the same SQL query.
+// This avoids one task lookup per run while keeping retries tied to task-level
+// creation time rather than run creation time.
+func (r *RunRepo) ListForStationSummary(ctx context.Context, stationID string, limit int) ([]*RunSummaryRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := r.q.QueryContext(ctx, `
+		SELECT `+runScanCols+`,
+		       (SELECT t.created_at FROM tasks t WHERE t.task_id = runs.task_id)
+		FROM runs
+		WHERE station_revision_id IN (
+			SELECT revision_id FROM station_revisions WHERE station_id = ?
+		)
+		ORDER BY run_id DESC
+		LIMIT ?`, stationID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]*RunSummaryRecord, 0)
+	for rows.Next() {
+		var taskCreatedAt sql.NullTime
+		rec := &RunSummaryRecord{RunRecord: &RunRecord{}}
+		if err := scanRunInto(rows, rec.RunRecord, &taskCreatedAt); err != nil {
+			return nil, err
+		}
+		if taskCreatedAt.Valid {
+			tm := taskCreatedAt.Time.UTC()
+			rec.TaskCreatedAt = &tm
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
 }
 
 // scanner abstracts *sql.Row and *sql.Rows for shared scan helpers.

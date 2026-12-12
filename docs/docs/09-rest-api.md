@@ -68,7 +68,14 @@ occupants with a `task_id` but no `run_id` or `retry_index`. Such an occupant is
 task-backed, not a placeholder run. Run-backed occupants always carry
 `retry_index`, including an explicit `retry_index: 0` for r0; clients can use
 field presence to distinguish run identity from task-only occupancy. Once
-creation of a real run starts, normal run-backed occupancy supersedes it. Interval success/failure counters retain
+creation of a real run starts, normal run-backed occupancy supersedes it.
+
+Every slot occupant also carries `task_created_at`, the owning task record's
+UTC creation timestamp. For run-backed occupants the value is identical across
+all retries of the task and is distinct from the run's own `created_at` and
+`terminal_at`; for task-only occupants it is the accepted (or failed-before-
+run) task's creation time. Clients must not substitute a run timestamp when
+this field is absent from an older upstream. Interval success/failure counters retain
 their run/execution-based semantics; a task that fails during preparation has
 no run to increment those counters and is instead visible through task records
 and the console station activity view's failed task-only section.

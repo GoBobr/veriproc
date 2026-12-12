@@ -51,6 +51,7 @@ http:
 ui:
   refresh_interval: 5s            # dashboard auto-refresh cadence
   visible_slot_count: 15          # number of live slots shown
+  task_order: status_grouped      # status_grouped (default) | task_id | created_at
   completed_visibility_timeout: 30s   # how long completed items linger
   default_stats_since: 24h        # default stats window
   upstream_summary_timeout: 30s   # timeout fetching an instance summary
@@ -98,6 +99,7 @@ instances:
 | `http` | `bind_addr` | Address the console UI/API listens on. |
 | `ui` | `refresh_interval` | How often the dashboard refreshes. |
 | `ui` | `visible_slot_count` | Number of live processing slots displayed. |
+| `ui` | `task_order` | Console-wide task ordering: `status_grouped` (default), `task_id`, or `created_at`. See [Task ordering](#task-ordering). |
 | `ui` | `completed_visibility_timeout` | How long completed items stay visible. `0` disables age-based pruning: completed jobs then always remain in the rows and the dashboard "completed" toggle is disabled. |
 | `ui` | `default_stats_since` | Default statistics lookback window. |
 | `ui` | `upstream_summary_timeout` | Per-instance summary fetch timeout. |
@@ -115,6 +117,29 @@ instances:
 | `instances[]` | `upstream_timeout_ms` | Per-request timeout to the upstream. |
 | `instances[]` | `working_root_base` | Base path for resolving run working roots in the UI. |
 | `instances[]` | `allowed_roots` | Filesystem roots that may be browsed/previewed; resolved to absolute, symlink-checked paths at startup. |
+
+### Task ordering
+
+`ui.task_order` is a console-wide setting applied to every managed instance;
+there is no per-instance or per-station override. It accepts:
+
+- **`status_grouped` (default)** — current/actionable work first: running,
+  queued/accepted (including accepted task-only occupants), failed/cancelled,
+  then completed history, with task ID ascending inside each group.
+- **`task_id`** — all visible task occupants by task ID ascending, regardless
+  of status. A task keeps its position when its status changes.
+- **`created_at`** — all visible task occupants by the owning task's creation
+  time, newest first. Equal timestamps use task ID ascending. A retry uses the
+  original task's timestamp, not the newer run's creation time, so retries do
+  not move the task. If an older upstream omits a task timestamp, that
+  occupant sorts after all timestamped occupants by task ID; run creation,
+  terminal, and window times are never substituted.
+
+All modes share the same visibility rules: hidden acknowledgements, completed
+visibility/interval handling, latest-run-per-task deduplication, and
+post-ordering truncation with task-only occupant handling are identical. Empty
+slots follow all non-empty occupants, and the overflow badge continues to
+count visible task occupants beyond the configured slot count.
 
 ## 10.4 Security notes
 
