@@ -202,16 +202,26 @@ func run(args []string) error {
 		return err
 	}
 
-	// M6: optional rolling-archive publisher.
-	var pubSvc *publisher.Service
-	if base := firstArchiveBase(archivePaths); base != "" {
-		pubSvc = publisher.New(publisher.Config{
-			Store:       st,
-			ArchiveBase: base,
-			Logger:      logger,
-			Interval:    5 * time.Second,
-		})
+	// M6: asynchronous rolling-archive publication data plane. The control
+	// plane (runs service) owns claims/attempts/finalization; the publisher
+	// owns bounded byte-copy work and never receives the store.
+	recovered, err := st.Publications().RecoverStaleClaims(context.Background(), time.Now().UTC())
+	if err != nil {
+		return err
 	}
+	if recovered > 0 {
+		logger.Info().Int("publications", recovered).Msg("recovered interrupted publication claims")
+	}
+	publicationAdapter := runs.NewPublicationWorkerAdapter(runsSvc)
+	pubSvc := publisher.New(publisher.Config{
+		Archives:     archivePaths,
+		Workers:      cfg.Publisher.Workers,
+		Logger:       logger,
+		Interval:     5 * time.Second,
+		WorkSource:   publicationAdapter,
+		ResultSink:   publicationAdapter,
+		Checkpointer: publicationAdapter,
+	})
 
 	router := httpapi.NewRouter(httpapi.Deps{
 		Config:                cfg,
@@ -268,13 +278,11 @@ func run(args []string) error {
 	}()
 
 	// M6: rolling-archive publisher.
-	if pubSvc != nil {
-		go func() {
-			if err := pubSvc.Run(dispatcherCtx); err != nil && !errors.Is(err, context.Canceled) {
-				logger.Warn().Err(err).Msg("publisher exited with error")
-			}
-		}()
-	}
+	go func() {
+		if err := pubSvc.Run(dispatcherCtx); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn().Err(err).Msg("publisher exited with error")
+		}
+	}()
 
 	// M7: reconciliation worker.
 	go reconcilerSvc.Run(dispatcherCtx)
@@ -408,16 +416,6 @@ func slurmExecutorConfig(cfg config.ExecutorConfig) executor.SlurmConfig {
 			User:          cfg.Docker.User,
 		},
 	}
-}
-
-func firstArchiveBase(paths map[string]string) string {
-	if paths["default"] != "" {
-		return paths["default"]
-	}
-	for _, path := range paths {
-		return path
-	}
-	return ""
 }
 
 // buildGroupCompleteNotifier returns a GroupCompleteNotifier that, when a

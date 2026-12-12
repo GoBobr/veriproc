@@ -77,6 +77,7 @@ func NewRouter(d Deps) http.Handler {
 		mux.HandleFunc("POST /api/v1/tasks/{task_id}/retry", rh.retry)
 		mux.HandleFunc("POST /api/v1/runs/{run_id}/cancel", rh.cancel)
 		mux.HandleFunc("POST /api/v1/runs/{run_id}/promote", rh.promote)
+		mux.HandleFunc("POST /api/v1/runs/{run_id}/republish", rh.republish)
 		mux.HandleFunc("GET /api/v1/runs/{run_id}/jobs", rh.listJobs)
 		mux.HandleFunc("GET /api/v1/runs/{run_id}/artifacts", rh.listArtifacts)
 		mux.HandleFunc("GET /api/v1/runs/{run_id}/logs", rh.listLogs)

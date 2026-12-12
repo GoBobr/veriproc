@@ -2,8 +2,14 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { useAuth } from "../state/auth";
 import { useFetch, usePoll } from "../state/poll";
 import { DeleteDialog, type DeleteTarget } from "../components/DeleteDialog";
+import { PublicationDialog } from "../components/PublicationDialog";
 import { stationHref } from "../state/router";
-import type { PreviewResponse, TreeResponse } from "../api/types";
+import type {
+  PreviewResponse,
+  Publication,
+  RunArtifactsResponse,
+  TreeResponse,
+} from "../api/types";
 
 interface Props {
   instanceID: string;
@@ -54,6 +60,27 @@ export function TaskPage({ instanceID, taskID, initialRetry }: Props) {
   // Destructive actions: available for operators regardless of run state —
   // the console relay cancels non-terminal targets before deleting.
   const [deleteTargets, setDeleteTargets] = useState<DeleteTarget[] | null>(null);
+  // Publication retry is asynchronous: after enqueue, keep polling the
+  // ordinary run/artifact representations until the queued work settles.
+  const [republishOpen, setRepublishOpen] = useState(false);
+  const [publicationWatch, setPublicationWatch] = useState(false);
+  const artifactsQ = usePoll<RunArtifactsResponse>(
+    () => retryIndex === null
+      ? Promise.resolve({ items: [] })
+      : client.listRunArtifacts(instanceID, taskID, retryIndex),
+    publicationWatch ? 2000 : (taskTerminal ? 0 : POLL_INTERVAL_MS),
+    [instanceID, taskID, retryIndex, publicationWatch, taskTerminal]
+  );
+  const outputPublications: Publication[] = [];
+  let hasValidatedPublication = false;
+  for (const artifact of artifactsQ.data?.items ?? []) {
+    const pubs = artifact.publication_summary?.publications ?? [];
+    if (artifact.logical_type === "output" && pubs.length > 0) {
+      hasValidatedPublication = true;
+      outputPublications.push(...pubs);
+    }
+  }
+  const canRepublish = isOperator && retryIndex !== null && hasValidatedPublication;
   // Task-level failure summary (e.g. a fatal preparation error that occurs
   // before any run is created). Surfaced only when no run carries its own
   // failure detail, so we don't duplicate the per-run reason below.
@@ -98,6 +125,22 @@ export function TaskPage({ instanceID, taskID, initialRetry }: Props) {
           onDone={onDeleteDone}
         />
       )}
+      {republishOpen && retryIndex !== null && (
+        <PublicationDialog
+          key={retryIndex}
+          instanceID={instanceID}
+          taskID={taskID}
+          retryIndex={retryIndex}
+          publications={outputPublications}
+          onClose={() => setRepublishOpen(false)}
+          onAccepted={() => {
+            setPublicationWatch(true);
+            artifactsQ.refresh();
+            runsQ.refresh();
+            taskQ.refresh();
+          }}
+        />
+      )}
       <div class="task-header">
         <div class="task-title-row">
           <h2><span class="task-instance-prefix">{instanceID} / </span>{taskID}</h2>
@@ -127,6 +170,15 @@ export function TaskPage({ instanceID, taskID, initialRetry }: Props) {
               }}
             >
               cancel
+            </button>
+          )}
+          {canRepublish && (
+            <button
+              class="secondary small"
+              title="Repeat publication"
+              onClick={() => setRepublishOpen(true)}
+            >
+              repeat publication
             </button>
           )}
           {isOperator && retryIndex !== null && (

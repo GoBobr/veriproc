@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -46,6 +47,8 @@ type runWire struct {
 	ProcessingFingerprint   string     `json:"processing_fingerprint,omitempty"`
 	FailureReason           string     `json:"failure_reason,omitempty"`
 	FailureSummary          string     `json:"failure_summary,omitempty"`
+	FinalizationStage       string     `json:"finalization_stage,omitempty"`
+	FailureStage            string     `json:"failure_stage,omitempty"`
 	CreatedAt               time.Time  `json:"created_at"`
 	PreparedAt              *time.Time `json:"prepared_at,omitempty"`
 	DispatchedAt            *time.Time `json:"dispatched_at,omitempty"`
@@ -104,19 +107,51 @@ type publicationSummary struct {
 }
 
 type publicationWire struct {
-	PublicationID    string     `json:"publication_id"`
-	ArchiveID        string     `json:"archive_id"`
-	TargetPath       string     `json:"target_path"`
-	ObjectKind       string     `json:"object_kind"`
-	PublicationMode  string     `json:"publication_mode"`
-	PublicationState string     `json:"publication_state"`
-	Size             int64      `json:"size,omitempty"`
-	Checksum         string     `json:"checksum,omitempty"`
-	ChecksumAlgo     string     `json:"checksum_algorithm,omitempty"`
-	ChecksumSource   string     `json:"checksum_source,omitempty"`
-	FailureReason    string     `json:"failure_reason,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	PublishedAt      *time.Time `json:"published_at,omitempty"`
+	PublicationID          string                  `json:"publication_id"`
+	ArchiveID              string                  `json:"archive_id"`
+	TargetPath             string                  `json:"target_path"`
+	ObjectKind             string                  `json:"object_kind"`
+	PublicationMode        string                  `json:"publication_mode"`
+	PublicationState       string                  `json:"publication_state"`
+	OnExisting             string                  `json:"on_existing"`
+	AttemptCount           int                     `json:"attempt_count"`
+	LastAttemptAt          *time.Time              `json:"last_attempt_at,omitempty"`
+	FailureStage           string                  `json:"failure_stage,omitempty"`
+	FailureReason          string                  `json:"failure_reason,omitempty"`
+	VerificationOutcome    string                  `json:"verification_outcome,omitempty"`
+	PreviousTargetMetadata any                     `json:"previous_target_metadata,omitempty"`
+	RequestedAt            *time.Time              `json:"requested_at,omitempty"`
+	RequestedBy            string                  `json:"requested_by,omitempty"`
+	RequestReason          string                  `json:"request_reason,omitempty"`
+	RequestForce           bool                    `json:"request_force,omitempty"`
+	Size                   int64                   `json:"size,omitempty"`
+	Checksum               string                  `json:"checksum,omitempty"`
+	ChecksumAlgo           string                  `json:"checksum_algorithm,omitempty"`
+	ChecksumSource         string                  `json:"checksum_source,omitempty"`
+	CreatedAt              time.Time               `json:"created_at"`
+	PublishedAt            *time.Time              `json:"published_at,omitempty"`
+	LatestAttempt          *publicationAttemptWire `json:"latest_attempt,omitempty"`
+}
+
+type publicationAttemptWire struct {
+	AttemptID              string     `json:"attempt_id"`
+	AttemptNumber          int        `json:"attempt_number"`
+	State                  string     `json:"state"`
+	OnExisting             string     `json:"on_existing"`
+	Actor                  string     `json:"actor,omitempty"`
+	Reason                 string     `json:"reason,omitempty"`
+	Forced                 bool       `json:"forced,omitempty"`
+	FailureStage           string     `json:"failure_stage,omitempty"`
+	FailureReason          string     `json:"failure_reason,omitempty"`
+	VerificationOutcome    string     `json:"verification_outcome,omitempty"`
+	SourceIdentity         string     `json:"source_identity,omitempty"`
+	StagingIdentity        string     `json:"staging_identity,omitempty"`
+	TargetIdentity         string     `json:"target_identity,omitempty"`
+	PreviousTargetMetadata any        `json:"previous_target_metadata,omitempty"`
+	NewTargetMetadata      any        `json:"new_target_metadata,omitempty"`
+	DownstreamRefs         any        `json:"downstream_refs,omitempty"`
+	CreatedAt              time.Time  `json:"created_at"`
+	CompletedAt            *time.Time `json:"completed_at,omitempty"`
 }
 
 type runListResponse struct {
@@ -160,7 +195,11 @@ func (h *runHandler) get(w http.ResponseWriter, r *http.Request) {
 		detail.ExecutionNode = active.Node
 	}
 	for _, a := range arts {
-		detail.Artifacts = append(detail.Artifacts, toArtifactWire(a))
+		aw := toArtifactWire(a)
+		if pubs, perr := h.svc.ListPublicationsByArtifact(r.Context(), a.ArtifactID); perr == nil && len(pubs) > 0 {
+			aw.PublicationSummary = h.buildPublicationSummary(r.Context(), pubs)
+		}
+		detail.Artifacts = append(detail.Artifacts, aw)
 	}
 	writeJSON(w, http.StatusOK, detail)
 }
@@ -318,42 +357,95 @@ func (h *runHandler) listArtifacts(w http.ResponseWriter, r *http.Request) {
 	for _, a := range arts {
 		w := toArtifactWire(a)
 		if pubs, perr := h.svc.ListPublicationsByArtifact(r.Context(), a.ArtifactID); perr == nil && len(pubs) > 0 {
-			w.PublicationSummary = buildPublicationSummary(pubs)
+			w.PublicationSummary = h.buildPublicationSummary(r.Context(), pubs)
 		}
 		out = append(out, w)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": out})
 }
 
-func buildPublicationSummary(pubs []*store.PublicationRecord) *publicationSummary {
+func (h *runHandler) buildPublicationSummary(ctx context.Context, pubs []*store.PublicationRecord) *publicationSummary {
 	sum := &publicationSummary{Publications: make([]publicationWire, 0, len(pubs))}
 	for _, p := range pubs {
 		pw := publicationWire{
-			PublicationID:    p.PublicationID,
-			ArchiveID:        p.ArchiveID,
-			TargetPath:       p.TargetPath,
-			ObjectKind:       p.ObjectKind,
-			PublicationMode:  p.PublicationMode,
-			PublicationState: p.PublicationState,
-			Size:             p.Size,
-			Checksum:         p.Checksum,
-			ChecksumAlgo:     p.ChecksumAlgo,
-			ChecksumSource:   p.ChecksumSource,
-			FailureReason:    p.FailureReason,
-			CreatedAt:        p.CreatedAt.UTC(),
-			PublishedAt:      nullableTime(p.PublishedAt),
+			PublicationID:          p.PublicationID,
+			ArchiveID:              p.ArchiveID,
+			TargetPath:             p.TargetPath,
+			ObjectKind:             p.ObjectKind,
+			PublicationMode:        p.PublicationMode,
+			PublicationState:       p.PublicationState,
+			OnExisting:             p.OnExisting,
+			AttemptCount:           p.AttemptCount,
+			LastAttemptAt:          nullableTime(p.LastAttemptAt),
+			FailureStage:           p.FailureStage,
+			FailureReason:          p.FailureReason,
+			VerificationOutcome:    p.VerificationOutcome,
+			PreviousTargetMetadata: metadataValue(p.PreviousTargetMetadata),
+			RequestedAt:            nullableTime(p.RequestedAt),
+			RequestedBy:            p.RequestedBy,
+			RequestReason:          p.RequestReason,
+			RequestForce:           p.RequestForce,
+			Size:                   p.Size,
+			Checksum:               p.Checksum,
+			ChecksumAlgo:           p.ChecksumAlgo,
+			ChecksumSource:         p.ChecksumSource,
+			CreatedAt:              p.CreatedAt.UTC(),
+			PublishedAt:            nullableTime(p.PublishedAt),
+		}
+		if attempt, err := h.svc.LatestPublicationAttempt(ctx, p.PublicationID); err == nil {
+			pw.LatestAttempt = toPublicationAttemptWire(attempt)
+			if pw.VerificationOutcome == "" {
+				pw.VerificationOutcome = attempt.VerificationOutcome
+			}
 		}
 		sum.Publications = append(sum.Publications, pw)
 		switch p.PublicationState {
 		case store.PublicationStatePublished:
 			sum.PublishedCount++
-		case store.PublicationStatePending:
+		case store.PublicationStatePending, store.PublicationStatePublishing:
 			sum.PendingCount++
 		case store.PublicationStateFailed:
 			sum.FailedCount++
 		}
 	}
 	return sum
+}
+
+func toPublicationAttemptWire(a *store.PublicationAttempt) *publicationAttemptWire {
+	if a == nil {
+		return nil
+	}
+	return &publicationAttemptWire{
+		AttemptID:              a.AttemptID,
+		AttemptNumber:          a.AttemptNumber,
+		State:                  a.State,
+		OnExisting:             a.OnExisting,
+		Actor:                  a.Actor,
+		Reason:                 a.Reason,
+		Forced:                 a.Forced,
+		FailureStage:           a.FailureStage,
+		FailureReason:          a.FailureReason,
+		VerificationOutcome:    a.VerificationOutcome,
+		SourceIdentity:         a.SourceIdentity,
+		StagingIdentity:        a.StagingIdentity,
+		TargetIdentity:         a.TargetIdentity,
+		PreviousTargetMetadata: metadataValue(a.PreviousTargetMetadata),
+		NewTargetMetadata:      metadataValue(a.NewTargetMetadata),
+		DownstreamRefs:         metadataValue(a.DownstreamRefs),
+		CreatedAt:              a.CreatedAt.UTC(),
+		CompletedAt:            nullableTime(a.CompletedAt),
+	}
+}
+
+func metadataValue(raw string) any {
+	if raw == "" {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal([]byte(raw), &v); err == nil {
+		return v
+	}
+	return raw
 }
 
 func (h *runHandler) listLogs(w http.ResponseWriter, r *http.Request) {
@@ -515,6 +607,8 @@ func toRunWire(r *store.RunRecord, t *store.TaskRecord) runWire {
 		ProcessingFingerprint: r.ProcessingFingerprint,
 		FailureReason:         r.FailureReason,
 		FailureSummary:        r.FailureReason,
+		FinalizationStage:     r.FinalizationStage,
+		FailureStage:          r.FailureStage,
 		CreatedAt:             r.CreatedAt.UTC(),
 	}
 	if t != nil {
@@ -596,6 +690,13 @@ func writeRunErr(w http.ResponseWriter, r *http.Request, err error) {
 		apierr.Write(w, r, http.StatusConflict, apierr.CodeInvalidStateTransition, err.Error())
 	case errors.Is(err, runs.ErrFatalPrepare):
 		apierr.Write(w, r, http.StatusUnprocessableEntity, apierr.CodeInputUnavailable, err.Error())
+	case errors.Is(err, runs.ErrNoValidatedOutputs), errors.Is(err, runs.ErrRepublishIneligible),
+		errors.Is(err, runs.ErrPublicationAttemptLive):
+		apierr.Write(w, r, http.StatusConflict, apierr.CodeInvalidStateTransition, err.Error())
+	case errors.Is(err, runs.ErrPublicationSelection):
+		apierr.Write(w, r, http.StatusNotFound, apierr.CodeNotFound, err.Error())
+	case errors.Is(err, runs.ErrInvalidRepublishRequest):
+		apierr.Write(w, r, http.StatusBadRequest, apierr.CodeInvalidRequest, err.Error())
 	default:
 		apierr.Write(w, r, http.StatusInternalServerError, apierr.CodeInternal, "internal error")
 	}

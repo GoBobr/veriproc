@@ -205,6 +205,9 @@ type OutputPublish struct {
 	RollingArchive string `yaml:"rolling_archive,omitempty" json:"rolling_archive,omitempty"`
 	Mode           string `yaml:"mode,omitempty" json:"mode,omitempty"`
 	TargetSubpath  string `yaml:"target_subpath,omitempty" json:"target_subpath,omitempty"`
+	// OnExisting controls an existing archive target:
+	// verify (default), overwrite, or skip.
+	OnExisting string `yaml:"on_existing,omitempty" json:"on_existing,omitempty"`
 }
 
 type OutputDefinitions []OutputDefinition
@@ -562,6 +565,10 @@ func normalizeDefinition(def Definition) Definition {
 			if def.Outputs[i].Publish.Mode == "" {
 				def.Outputs[i].Publish.Mode = "copy"
 			}
+			def.Outputs[i].Publish.OnExisting = strings.ToLower(strings.TrimSpace(def.Outputs[i].Publish.OnExisting))
+			if def.Outputs[i].Publish.OnExisting == "" {
+				def.Outputs[i].Publish.OnExisting = "verify"
+			}
 		}
 	}
 	return def
@@ -739,8 +746,17 @@ func validateDefinition(def Definition) error {
 		}
 	}
 	for _, out := range def.Outputs {
-		if out.Publish != nil && out.Publish.RollingArchive == "" {
+		if out.Publish == nil {
+			continue
+		}
+		if out.Publish.RollingArchive == "" {
 			return fmt.Errorf("output %s publish.rolling_archive must not be empty", out.FileType)
+		}
+		switch out.Publish.OnExisting {
+		case "", "verify", "overwrite", "skip":
+			// valid (empty is normalized to verify)
+		default:
+			return fmt.Errorf("output %s publish.on_existing %q invalid; must be verify, overwrite, or skip", out.FileType, out.Publish.OnExisting)
 		}
 	}
 	return nil

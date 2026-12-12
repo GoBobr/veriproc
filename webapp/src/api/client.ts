@@ -5,6 +5,9 @@ import type {
   Identity,
   InstancesResponse,
   PreviewResponse,
+  RepublishRequest,
+  RepublishResponse,
+  RunArtifactsResponse,
   StationConfigResponse,
   StationRunsResponse,
   SystemInfo,
@@ -211,6 +214,24 @@ export class ConsoleClient {
     this.send<{ items: Record<string, unknown>[] }>(
       "GET",
       `/api/console/instances/${enc(instanceID)}/tasks/${enc(taskID)}/runs`
+    );
+
+  listRunArtifacts = (instanceID: string, taskID: string, retryIndex: number) =>
+    this.send<RunArtifactsResponse>(
+      "GET",
+      `/api/console/instances/${enc(instanceID)}/tasks/${enc(taskID)}/runs/${retryIndex}/artifacts`
+    );
+
+  republishRun = (
+    instanceID: string,
+    taskID: string,
+    retryIndex: number,
+    body: RepublishRequest
+  ) =>
+    this.send<RepublishResponse>(
+      "POST",
+      `/api/console/instances/${enc(instanceID)}/tasks/${enc(taskID)}/runs/${retryIndex}/republish`,
+      body
     );
 
   listTree = (instanceID: string, taskID: string, retryIndex: number, path: string) =>

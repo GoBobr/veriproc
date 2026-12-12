@@ -454,3 +454,34 @@ execution:
 		t.Fatal("expected validation error")
 	}
 }
+
+func TestLoader_PublishOnExistingPolicy(t *testing.T) {
+	base := func(policy string) stations.Definition {
+		return stations.Definition{
+			StationID:   "STATION-A",
+			StationName: "SCE_2",
+			Execution:   stations.Execution{Executable: "./run.sh"},
+			Outputs: stations.OutputDefinitions{{
+				Name: "result.json", FileType: "RESULT", Required: true,
+				Publish: &stations.OutputPublish{RollingArchive: "hot", OnExisting: policy},
+			}},
+		}
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"", "verify"},
+		{"verify", "verify"},
+		{" OVERWRITE ", "overwrite"},
+		{"Skip", "skip"},
+	} {
+		spec, err := stations.SpecFromDefinition(base(tc.in))
+		if err != nil {
+			t.Fatalf("policy %q: %v", tc.in, err)
+		}
+		if got := spec.Outputs[0].Publish.OnExisting; got != tc.want {
+			t.Errorf("policy %q normalized to %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if _, err := stations.SpecFromDefinition(base("ignore")); err == nil {
+		t.Fatal("expected unsupported on_existing policy to be rejected")
+	}
+}

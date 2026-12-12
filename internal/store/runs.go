@@ -19,6 +19,8 @@ type RunRecord struct {
 	Canonicality            string
 	ProcessingFingerprint   string
 	FailureReason           string
+	FinalizationStage       string
+	FailureStage            string
 	CreatedAt               time.Time
 	PreparedAt              sql.NullTime
 	DispatchedAt            sql.NullTime
@@ -72,6 +74,7 @@ func (r *RunRepo) Get(ctx context.Context, runID string) (*RunRecord, error) {
 		       state, canonicality,
 		       COALESCE(processing_fingerprint, ''),
 		       COALESCE(failure_reason, ''),
+		       COALESCE(finalization_stage, ''), COALESCE(failure_stage, ''),
 		       created_at, prepared_at, dispatched_at, started_at, terminal_at,
 		       cancellation_requested_at, reconciliation_started_at
 		FROM runs WHERE run_id = ?`, runID)
@@ -81,6 +84,7 @@ func (r *RunRepo) Get(ctx context.Context, runID string) (*RunRecord, error) {
 		&rec.RunID, &rec.TaskID, &rec.StationRevisionID, &rec.RetryIndex, &rec.WorkingRoot,
 		&rec.State, &rec.Canonicality,
 		&rec.ProcessingFingerprint, &rec.FailureReason,
+		&rec.FinalizationStage, &rec.FailureStage,
 		&rec.CreatedAt, &rec.PreparedAt, &rec.DispatchedAt, &rec.StartedAt, &rec.TerminalAt,
 		&rec.CancellationRequestedAt, &rec.ReconciliationStartedAt,
 	); err != nil {
@@ -108,4 +112,3 @@ func (r *RunRepo) GetByTaskRetry(ctx context.Context, taskID string, retryIndex 
 	}
 	return r.Get(ctx, runID)
 }
-

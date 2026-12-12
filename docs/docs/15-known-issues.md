@@ -39,13 +39,19 @@ Priority: **P1** = correctness/data-integrity risk, **P2** = contract gap,
 - **Proposal**: Exclude `force` from the fingerprint; classify forced runs as
   non-canonical duplicates of the existing fingerprint owner.
 
-### KI-4: Async publication worker resolves all pending records against a single archive base
+### KI-4: Async publication worker resolves all pending records against a single archive base (RESOLVED)
 - **Spec**: §2.12.1
 - **Code**: `internal/publisher/publisher.go` joins record `TargetPath` against one
   configured `archiveBase` while records carry per-record `ArchiveID`.
 - **Impact**: Pending publications for archives other than the configured base are
   at risk of mispublication.
 - **Proposal**: Resolve the archive base per record `ArchiveID`.
+- **Resolution**: The publisher now receives the per-instance `archive_id → path`
+  map and resolves each assignment independently. `ArchiveBase` remains only as a
+  legacy single-root fallback when a record's archive ID has no configured entry.
+  Publication state, claims, attempts, retries, and finalization are owned by the
+  control plane; the worker is bounded (`publisher.workers`, default 1) and has no
+  store dependency.
 
 ### KI-5: Missing relational uniqueness constraints
 - **Spec**: §4.3.8, §4.3.11

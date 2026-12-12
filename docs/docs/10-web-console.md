@@ -451,3 +451,26 @@ The task detail page header offers, next to **cancel**:
 Both are available in any run state; non-terminal targets are cancelled first by the
 relay, exactly as the CLI `veriproc task delete` / `run delete` behaviour and the
 confirmation preview describe.
+
+### Repeat publication
+
+When the selected run has validated output artifacts with publication records,
+operators also see **repeat publication**. The dialog defaults to the safe
+`verify` policy. `overwrite` is an explicit choice; `skip` additionally requires
+an acknowledgement that the existing target is preserved **without byte
+verification**. `force` (for overwrites of targets already consumed by a
+downstream run) requires a non-empty reason.
+
+The gateway resolves the stable `(task_id, retry_index)` identity and relays the
+request to `POST /api/v1/runs/{run_id}/republish`. The upstream `202 Accepted`
+response is shown as **queued**, never as completed. The page then polls the
+normal run/artifact representations and shows terminal per-publication outcomes,
+including `skipped_existing`. Acceptance and failure are audited with subject,
+instance, task, and retry identity. Viewers cannot see or invoke the action.
+
+Gateway routes:
+
+```
+GET  /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/artifacts
+POST /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/republish
+```

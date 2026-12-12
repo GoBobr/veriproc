@@ -14,8 +14,9 @@ const runScanCols = `run_id, task_id, station_revision_id, retry_index, working_
 		       state, canonicality,
 		       COALESCE(processing_fingerprint, ''),
 		       COALESCE(failure_reason, ''),
-		       created_at, prepared_at, dispatched_at, started_at, terminal_at,
-		       cancellation_requested_at, reconciliation_started_at`
+	       COALESCE(finalization_stage, ''), COALESCE(failure_stage, ''),
+	       created_at, prepared_at, dispatched_at, started_at, terminal_at,
+	       cancellation_requested_at, reconciliation_started_at`
 
 func scanRun(s scanner) (*RunRecord, error) {
 	var r RunRecord
@@ -33,6 +34,7 @@ func scanRunInto(s scanner, r *RunRecord, extra ...any) error {
 		&r.RunID, &r.TaskID, &r.StationRevisionID, &r.RetryIndex, &r.WorkingRoot,
 		&r.State, &r.Canonicality,
 		&r.ProcessingFingerprint, &r.FailureReason,
+		&r.FinalizationStage, &r.FailureStage,
 		&r.CreatedAt, &r.PreparedAt, &r.DispatchedAt, &r.StartedAt, &r.TerminalAt,
 		&r.CancellationRequestedAt, &r.ReconciliationStartedAt,
 	}
@@ -160,10 +162,70 @@ func (r *RunRepo) MarkReadyForFinalization(ctx context.Context, runID string) er
 	return mustAffect(res, runID, "MarkReadyForFinalization")
 }
 
+// StartRouting atomically advances publication → routing and persists the
+// canonicality decision for the run. Exactly one caller wins.
+func (r *RunRepo) StartRouting(ctx context.Context, runID, canonicality string) (bool, error) {
+	res, err := r.q.ExecContext(ctx, `
+		UPDATE runs
+		SET canonicality = ?, finalization_stage = 'routing'
+		WHERE run_id = ? AND state = 'finalizing' AND finalization_stage = 'publication'`,
+		canonicality, runID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// TryBeginCompletion atomically claims routing → completing. The caller must
+// perform all downstream writes in the same transaction so a crash rolls the
+// claim back to routing.
+func (r *RunRepo) TryBeginCompletion(ctx context.Context, runID string) (bool, error) {
+	res, err := r.q.ExecContext(ctx, `
+		UPDATE runs SET finalization_stage = 'completing'
+		WHERE run_id = ? AND state = 'finalizing' AND finalization_stage = 'routing'`, runID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// SetFinalizationStage records the current finalization stage (publication,
+// routing, completing, complete) without changing the run's public state.
+func (r *RunRepo) SetFinalizationStage(ctx context.Context, runID, stage string) error {
+	res, err := r.q.ExecContext(ctx,
+		`UPDATE runs SET finalization_stage = ? WHERE run_id = ?`, stage, runID)
+	if err != nil {
+		return err
+	}
+	return mustAffect(res, runID, "SetFinalizationStage")
+}
+
+// SetFailureStage records which phase produced the current failure, keeping
+// publication failure distinguishable from execution/validation failure.
+func (r *RunRepo) SetFailureStage(ctx context.Context, runID, stage string) error {
+	res, err := r.q.ExecContext(ctx,
+		`UPDATE runs SET failure_stage = ? WHERE run_id = ?`, stage, runID)
+	if err != nil {
+		return err
+	}
+	return mustAffect(res, runID, "SetFailureStage")
+}
+
 // MarkComplete transitions finalizing → complete and sets canonicality.
+// Completion clears active failure markers while retaining attempt history.
 func (r *RunRepo) MarkComplete(ctx context.Context, runID, canonicality string, at time.Time) error {
 	res, err := r.q.ExecContext(ctx, `
-		UPDATE runs SET state = 'complete', canonicality = ?, terminal_at = ?
+		UPDATE runs
+		SET state = 'complete', canonicality = ?, terminal_at = ?,
+		    finalization_stage = 'complete', failure_stage = NULL
 		WHERE run_id = ? AND state = 'finalizing'`,
 		canonicality, at.UTC(), runID)
 	if err != nil {
@@ -409,9 +471,9 @@ func (r *RunRepo) List(ctx context.Context, f RunListFilter) (*RunListPage, erro
 		case "task_id":
 			if sortDir == "ASC" {
 				conds = append(conds, "(task_id > ? OR (task_id = ? AND run_id > ?))")
-				} else {
+			} else {
 				conds = append(conds, "(task_id < ? OR (task_id = ? AND run_id < ?))")
-				}
+			}
 			args = append(args, f.CursorTaskID, f.CursorTaskID, f.CursorRunID)
 		default: // run_id
 			if sortDir == "ASC" {

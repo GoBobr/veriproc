@@ -11,6 +11,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/gobobr/veriproc/internal/publisher"
+	runspkg "github.com/gobobr/veriproc/internal/runs"
 	"github.com/gobobr/veriproc/internal/store"
 )
 
@@ -45,12 +46,20 @@ func TestAPI_RunArtifacts_PublicationStatus_5_5_6(t *testing.T) {
 
 	// Drive the publisher once against a fresh archive directory.
 	archive := filepath.Join(t.TempDir(), "archive")
+	adapter := runspkg.NewPublicationWorkerAdapter(runspkg.NewService(runspkg.Config{
+		Store:           a.st,
+		RollingArchives: map[string]string{"primary": archive},
+		Clock:           func() time.Time { return time.Now().UTC() },
+		Logger:          zerolog.New(io.Discard),
+	}))
 	pub := publisher.New(publisher.Config{
-		Store:       a.st,
-		ArchiveBase: archive,
-		Clock:       func() time.Time { return time.Now().UTC() },
-		Logger:      zerolog.New(io.Discard),
-		Interval:    time.Hour,
+		Archives:     map[string]string{"primary": archive},
+		Clock:        func() time.Time { return time.Now().UTC() },
+		Logger:       zerolog.New(io.Discard),
+		Interval:     time.Hour,
+		WorkSource:   adapter,
+		ResultSink:   adapter,
+		Checkpointer: adapter,
 	})
 	if _, err := pub.Tick(ctx); err != nil {
 		t.Fatalf("publisher tick: %v", err)

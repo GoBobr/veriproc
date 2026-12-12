@@ -24,11 +24,12 @@ import (
 )
 
 type runAPI struct {
-	srv      *httptest.Server
-	st       *store.Store
-	tasks    *tasks.Service
-	runs     *runspkg.Service
-	dispatch *runspkg.Dispatcher
+	srv        *httptest.Server
+	st         *store.Store
+	tasks      *tasks.Service
+	runs       *runspkg.Service
+	dispatch   *runspkg.Dispatcher
+	archiveDir string
 }
 
 func newRunAPI(t *testing.T) *runAPI {
@@ -55,9 +56,14 @@ func newRunAPI(t *testing.T) *runAPI {
 	now := time.Date(2025, 7, 3, 11, 50, 0, 0, time.UTC)
 	tsvc := tasks.NewService(st, reg, func() time.Time { return now }, taskIDs)
 	exec := executor.NewStubExecutor(func() time.Time { return now })
+	archiveDir := filepath.Join(t.TempDir(), "archive")
+	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+		t.Fatalf("mkdir archive: %v", err)
+	}
 	rsvc := runspkg.NewService(runspkg.Config{
 		Store: st, Executors: executor.NewSingleExecutorRegistry(exec), Resolver: reg,
 		WorkingRootBase: t.TempDir(),
+		RollingArchives: map[string]string{"primary": archiveDir},
 		Clock:           func() time.Time { return now },
 		IDFactory:       runIDs,
 	})
@@ -72,7 +78,7 @@ func newRunAPI(t *testing.T) *runAPI {
 	})
 	srv := httptest.NewServer(router)
 	t.Cleanup(func() { srv.Close(); _ = st.Close() })
-	return &runAPI{srv: srv, st: st, tasks: tsvc, runs: rsvc, dispatch: disp}
+	return &runAPI{srv: srv, st: st, tasks: tsvc, runs: rsvc, dispatch: disp, archiveDir: archiveDir}
 }
 
 func (a *runAPI) submitOne(t *testing.T) string {

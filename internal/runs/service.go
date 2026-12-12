@@ -61,6 +61,15 @@ var (
 	// and the run must not be retried automatically. Examples: executor type
 	// not configured in instance.yaml.
 	ErrFatalDispatch = errors.New("runs: fatal dispatch error")
+	// ErrPublicationPending means finalization is waiting for the asynchronous
+	// publication worker; it is not a failure.
+	ErrPublicationPending = errors.New("runs: publication pending")
+	// ErrPublicationBlocked means a required publication failed or conflicted.
+	// The run stays finalizing and keeps its validated artifacts.
+	ErrPublicationBlocked = errors.New("runs: publication blocked")
+	// ErrFinalizationInProgress means another finalizer owns the completion
+	// transaction; the caller can simply re-read the run.
+	ErrFinalizationInProgress = errors.New("runs: finalization in progress")
 )
 
 // Service drives the run lifecycle. It is safe for concurrent use; per-run
@@ -520,6 +529,7 @@ func (s *Service) Poll(ctx context.Context, runID string) (*store.RunRecord, err
 		if reason == "" {
 			reason = "executor reported failure"
 		}
+		_ = s.store.Runs().SetFailureStage(ctx, runID, "execution")
 		markErr := s.store.Runs().MarkFailed(ctx, runID, reason, now)
 		if markErr != nil && !errors.Is(markErr, store.ErrInvalidTransition) {
 			return nil, markErr
@@ -544,6 +554,7 @@ func (s *Service) Poll(ctx context.Context, runID string) (*store.RunRecord, err
 			}
 		}
 	case executor.StatusCancelled:
+		_ = s.store.Runs().SetFailureStage(ctx, runID, "execution")
 		markErr := s.store.Runs().MarkFailed(ctx, runID, "cancelled", now)
 		if markErr != nil && !errors.Is(markErr, store.ErrInvalidTransition) {
 			return nil, markErr
@@ -563,6 +574,7 @@ func (s *Service) Poll(ctx context.Context, runID string) (*store.RunRecord, err
 		// Safety net: if sacct returns an unrecognised state but cancellation was
 		// requested, treat the job as cancelled so the run doesn't stay stuck.
 		if run.CancellationRequestedAt.Valid {
+			_ = s.store.Runs().SetFailureStage(ctx, runID, "execution")
 			markErr := s.store.Runs().MarkFailed(ctx, runID, "cancelled", now)
 			if markErr != nil && !errors.Is(markErr, store.ErrInvalidTransition) {
 				return nil, markErr

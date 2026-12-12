@@ -185,6 +185,7 @@ func (d *Dispatcher) dispatchReady(ctx context.Context) (bool, error) {
 			d.logger.Warn().Str("run_id", r.RunID).Err(err).Msg("dispatch failed")
 			if errors.Is(err, ErrFatalDispatch) {
 				reason := err.Error()
+				_ = d.svc.store.Runs().SetFailureStage(ctx, r.RunID, "execution")
 				if ferr := d.svc.store.Runs().MarkFailed(ctx, r.RunID, reason, d.svc.clock()); ferr != nil {
 					d.logger.Error().Str("run_id", r.RunID).Err(ferr).Msg("could not mark run failed after fatal dispatch error")
 				}
@@ -224,10 +225,23 @@ func (d *Dispatcher) finalizeReady(ctx context.Context) (bool, error) {
 	if len(finalizing) == 0 {
 		return false, nil
 	}
+	worked := false
 	for _, r := range finalizing {
-		if _, err := d.svc.Finalize(ctx, r.RunID); err != nil {
+		_, err := d.svc.Finalize(ctx, r.RunID)
+		switch {
+		case err == nil:
+			worked = true
+		case errors.Is(err, ErrPublicationPending), errors.Is(err, ErrPublicationBlocked):
+			// Durable waiting state, not an error: terminal publication
+			// results invoke finalization directly; a restart recovers claims.
+		case errors.Is(err, ErrFinalizationInProgress):
+			worked = true
+		default:
+			// The service has already applied the terminal failure transition
+			// where possible. Keep the dispatcher loop moving, as the historical
+			// synchronous finalizer did.
 			d.logger.Warn().Str("run_id", r.RunID).Err(err).Msg("finalize failed")
 		}
 	}
-	return true, nil
+	return worked, nil
 }

@@ -45,14 +45,25 @@ output marked with `publish` is queued for **publication** to its target rolling
 
 The **publisher** loop:
 
-- runs periodically (batch-based), independent of the dispatcher;
-- places each pending output into the target archive using the station's
-  `publish.mode` (`copy`/`move`/`symlink`/`hardlink` — see
+- claims durable pending publication records independently of the dispatcher; worker
+  concurrency is bounded by `publisher.workers` (default 1);
+- resolves each record's configured archive ID to its own archive root and applies the
+  station's `publish.mode` (`copy`/`move`/`symlink`/`hardlink` — see
   [Stations & Job Orders §6.5](06-stations.md#publication-modes));
-- records a publication entry with the target path and method.
+- records attempts, metadata-only verification outcomes, target identity, and any
+  downstream-overwrite guard references.
 
-Publication is **asynchronous**: a run can be `complete` before all its outputs are
-published. Failed publications are marked and retried/inspected separately.
+Publication is **asynchronous at the execution layer but a completion gate**: finalization
+persists intents and returns. The run stays `finalizing` (with `finalization_stage=publication`)
+until all required publications are terminal, then routing creates downstream tasks exactly
+once. A failed or `unverified` target leaves the run publication-blocked with
+`failure_stage=publication`; client requests and dispatcher polls continue normally.
+
+Use `veriproc run republish TASK_ID/rN` (or `POST /api/v1/runs/{run_id}/republish`) after
+correcting the target/archive. The call only enqueues work and returns `202 Accepted`; it
+never copies bytes inline. Select individual publications with `--publication`, override
+the policy with `--on-existing verify|overwrite|skip`, and supply `--force --reason "…"`
+for an audited overwrite of a target already consumed as a downstream input.
 
 ## 11.3 Retries
 

@@ -18,7 +18,6 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/gobobr/veriproc/internal/canonjson"
-	"github.com/gobobr/veriproc/internal/fileops"
 	"github.com/gobobr/veriproc/internal/policy"
 	"github.com/gobobr/veriproc/internal/stations"
 	"github.com/gobobr/veriproc/internal/store"
@@ -51,107 +50,161 @@ func (s *Service) Finalize(ctx context.Context, runID string) (*store.RunRecord,
 		return nil, fmt.Errorf("%w: cannot finalize run in state %q", ErrInvalidStateTransition, run.State)
 	}
 
-	logArtifacts, err := s.collectRunLogs(run)
-	if err != nil {
-		return nil, fmt.Errorf("write log: %w", err)
+	// First entry (and legacy runs with no persisted stage): validate outputs
+	// and persist all publication intents in one short transaction. No
+	// publication bytes are moved by finalization. If outputs were already
+	// validated before a restart/migration, only reconstruct the stage/intents.
+	if run.FinalizationStage == "" {
+		existingOutputs, err := s.store.Artifacts().ListByRun(ctx, runID, "output")
+		if err != nil {
+			return nil, err
+		}
+		outputArtifacts := existingOutputs
+		if len(existingOutputs) == 0 {
+			logArtifacts, err := s.collectRunLogs(run)
+			if err != nil {
+				_ = s.store.Runs().SetFailureStage(ctx, runID, "finalize")
+				_ = s.MarkFailedAndLog(ctx, runID, err.Error())
+				return nil, fmt.Errorf("write log: %w", err)
+			}
+			outputArtifacts, err = s.validateOutputs(ctx, run)
+			if err != nil {
+				_ = s.store.Runs().SetFailureStage(ctx, runID, "validation")
+				_ = s.MarkFailedAndLog(ctx, runID, err.Error())
+				return nil, fmt.Errorf("validate outputs: %w", err)
+			}
+			intents, err := s.buildPublicationIntents(ctx, run, outputArtifacts)
+			if err != nil {
+				_ = s.store.Runs().SetFailureStage(ctx, runID, "publication")
+				_ = s.MarkFailedAndLog(ctx, runID, err.Error())
+				return nil, err
+			}
+			err = s.store.InTx(ctx, func(tx *store.Tx) error {
+				for _, logArtifact := range logArtifacts {
+					if err := tx.Artifacts().Insert(ctx, logArtifact); err != nil {
+						return err
+					}
+				}
+				for _, oa := range outputArtifacts {
+					if err := tx.Artifacts().Insert(ctx, oa); err != nil {
+						return err
+					}
+				}
+				for _, intent := range intents {
+					if err := tx.Publications().Ensure(ctx, intent); err != nil {
+						return err
+					}
+				}
+				return tx.Runs().SetFinalizationStage(ctx, runID, "publication")
+			})
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			intents, err := s.buildPublicationIntents(ctx, run, existingOutputs)
+			if err != nil {
+				return nil, err
+			}
+			if err := s.store.InTx(ctx, func(tx *store.Tx) error {
+				for _, intent := range intents {
+					if err := tx.Publications().Ensure(ctx, intent); err != nil {
+						return err
+					}
+				}
+				return tx.Runs().SetFinalizationStage(ctx, runID, "publication")
+			}); err != nil {
+				return nil, err
+			}
+		}
+		run, err = s.store.Runs().Get(ctx, runID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	outputArtifacts, err := s.validateOutputs(ctx, run)
-	if err != nil {
-		_ = s.MarkFailedAndLog(ctx, runID, err.Error())
-		return nil, fmt.Errorf("validate outputs: %w", err)
+	// Publication stage: only the async worker moves bytes. Pending work is
+	// an expected wait; terminal failure blocks the run in finalizing.
+	if run.FinalizationStage == "publication" {
+		pubs, err := s.store.Publications().ListByRun(ctx, runID)
+		if err != nil {
+			return nil, err
+		}
+		pending, failed := false, false
+		for _, p := range pubs {
+			switch p.PublicationState {
+			case store.PublicationStatePending, store.PublicationStatePublishing:
+				pending = true
+			case store.PublicationStateFailed:
+				failed = true
+			}
+		}
+		if pending {
+			return run, ErrPublicationPending
+		}
+		if failed {
+			if err := s.store.Runs().SetFailureStage(ctx, runID, "publication"); err != nil {
+				return nil, err
+			}
+			run.FailureStage = "publication"
+			return run, ErrPublicationBlocked
+		}
+		canonicality, advanced, err := s.startRouting(ctx, run)
+		if err != nil {
+			switch {
+			case errors.Is(err, errPublicationPendingState):
+				return run, ErrPublicationPending
+			case errors.Is(err, errPublicationFailedState):
+				_ = s.store.Runs().SetFailureStage(ctx, runID, "publication")
+				run.FailureStage = "publication"
+				return run, ErrPublicationBlocked
+			default:
+				return nil, err
+			}
+		}
+		if advanced {
+			run.Canonicality = canonicality
+		}
+		run, err = s.store.Runs().Get(ctx, runID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	// Spec §2.14.1 / §3.15: forced reruns must not silently overwrite the
-	// previous canonical record. They are persisted as "forced" runs and do
-	// not compete for the canonical claim.
+	if run.FinalizationStage == "complete" {
+		return run, nil
+	}
+	if run.FinalizationStage != "routing" {
+		// Another finalizer is in the completion transaction.
+		return run, ErrFinalizationInProgress
+	}
+
+	canonicality := run.Canonicality
+	if canonicality == "" {
+		canonicality = "canonical"
+	}
 	task, err := s.store.Tasks().Get(ctx, run.TaskID)
 	if err != nil {
 		return nil, err
 	}
-	canonicality := "canonical"
-	switch {
-	case task.Force:
-		canonicality = "forced"
-	case run.ProcessingFingerprint != "":
-		fp, err := s.store.Fingerprints().GetByValue(ctx, run.ProcessingFingerprint)
-		if err != nil {
-			return nil, err
-		}
-		won, err := s.store.Fingerprints().ClaimCanonical(ctx, fp.FingerprintID, run.RunID)
-		if err != nil {
-			return nil, err
-		}
-		if !won {
-			canonicality = "duplicate"
-		} else {
-			// Record the initial canonical election in the audit log.
-			_ = s.store.Canonicality().RecordElection(ctx,
-				fp.FingerprintID, run.RunID, "auto:first-finalize", "system", s.clock().UTC())
-		}
-	}
-
-	// Emit a structured log explaining the canonicality decision so operators
-	// can diagnose why a run is or is not triggering downstream tasks.
-	canonRunRef := fmt.Sprintf("%s/r%d", run.TaskID, run.RetryIndex)
-	switch canonicality {
-	case "canonical":
-		s.logger.Debug().
-			Str("run_ref", canonRunRef).
-			Str("fingerprint", run.ProcessingFingerprint).
-			Msg("run elected canonical")
-	case "duplicate":
-		s.logger.Warn().
-			Str("run_ref", canonRunRef).
-			Str("fingerprint", run.ProcessingFingerprint).
-			Msg("run is duplicate — fingerprint already owned; downstream tasks will still be triggered")
-	case "forced":
-		s.logger.Info().
-			Str("run_ref", canonRunRef).
-			Msg("run is forced — does not compete for fingerprint ownership")
-	}
-
-	now := s.clock().UTC()
-	publicationRecords, err := s.buildPublicationRecords(ctx, run, outputArtifacts)
-	if err != nil {
-		_ = s.MarkFailedAndLog(ctx, runID, err.Error())
-		return nil, err
-	}
+	s.logCanonicality(run, canonicality)
 	downstreamPlan, err := s.buildDownstreamPlan(ctx, run, task, canonicality)
 	if err != nil {
+		_ = s.store.Runs().SetFailureStage(ctx, runID, "routing")
 		_ = s.MarkFailedAndLog(ctx, runID, err.Error())
 		return nil, err
 	}
-	downstreamTasks := downstreamPlan.Tasks
-	parentRunRef := fmt.Sprintf("%s/r%d", run.TaskID, run.RetryIndex)
-	for _, dt := range downstreamTasks {
-		s.logger.Info().
-			Str("task_id", dt.TaskID).
-			Str("station", dt.DestinationStationID).
-			Time("window_start", dt.WindowStart).
-			Time("window_end", dt.WindowEnd).
-			Str("trigger", parentRunRef).
-			Msg("downstream task generated")
-	}
-
+	now := s.clock().UTC()
+	errCompletionRaced := errors.New("completion already claimed")
 	err = s.store.InTx(ctx, func(tx *store.Tx) error {
-		for _, logArtifact := range logArtifacts {
-			if err := tx.Artifacts().Insert(ctx, logArtifact); err != nil {
-				return err
-			}
+		won, err := tx.Runs().TryBeginCompletion(ctx, runID)
+		if err != nil {
+			return err
 		}
-		for _, oa := range outputArtifacts {
-			if err := tx.Artifacts().Insert(ctx, oa); err != nil {
-				return err
-			}
+		if !won {
+			return errCompletionRaced
 		}
 		if downstreamPlan.TaskOutArtifact != nil {
 			if err := tx.Artifacts().Insert(ctx, downstreamPlan.TaskOutArtifact); err != nil {
-				return err
-			}
-		}
-		for _, pub := range publicationRecords {
-			if err := tx.Publications().Insert(ctx, pub); err != nil && !errors.Is(err, store.ErrConflict) {
 				return err
 			}
 		}
@@ -169,7 +222,7 @@ func (s *Service) Finalize(ctx context.Context, runID string) (*store.RunRecord,
 		for _, taskID := range downstreamPlan.JoinTaskIDs {
 			joinTasks[taskID] = true
 		}
-		for _, child := range downstreamTasks {
+		for _, child := range downstreamPlan.Tasks {
 			if err := tx.Tasks().Insert(ctx, child); err != nil && !errors.Is(err, store.ErrConflict) {
 				return err
 			}
@@ -178,8 +231,6 @@ func (s *Service) Finalize(ctx context.Context, runID string) (*store.RunRecord,
 				return err
 			}
 			if joinTasks[child.TaskID] {
-				// Atomically increment the arrival counter and release the join
-				// task only when all expected producers have contributed.
 				arrived, err := tx.Tasks().IncrementJoinArrival(ctx, child.TaskID)
 				if err != nil {
 					return err
@@ -198,34 +249,27 @@ func (s *Service) Finalize(ctx context.Context, runID string) (*store.RunRecord,
 		if err := tx.Tasks().SetLatestRun(ctx, run.TaskID, run.RetryIndex); err != nil {
 			return err
 		}
-		if canonicality == "canonical" {
+		switch canonicality {
+		case "canonical":
 			if err := tx.Tasks().SetCanonicalRun(ctx, run.TaskID, run.RetryIndex, now); err != nil {
 				return err
 			}
 			if err := tx.Tasks().SetState(ctx, run.TaskID, "completed", ""); err != nil {
 				return err
 			}
-		} else if canonicality == "forced" {
-			// Forced reruns mark the task completed but do not overwrite
-			// canonical_run_id (Spec §3.15).
-			if err := tx.Tasks().SetState(ctx, run.TaskID, "completed", ""); err != nil {
-				return err
-			}
-		} else if canonicality == "duplicate" {
-			// Duplicate runs still complete the task — the canonical run from
-			// an earlier or concurrent submission already owns the fingerprint
-			// and has triggered downstream. The task must not stay in
-			// "accepted" indefinitely.
+		case "forced", "duplicate":
 			if err := tx.Tasks().SetState(ctx, run.TaskID, "completed", ""); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+	if errors.Is(err, errCompletionRaced) {
+		return s.store.Runs().Get(ctx, runID)
+	}
 	if err != nil {
 		return nil, err
 	}
-	// Log task finalization at INFO so operators can track end-to-end progress.
 	finalRunRef := fmt.Sprintf("%s/r%d", run.TaskID, run.RetryIndex)
 	s.logger.Info().
 		Str("run_ref", finalRunRef).
@@ -235,9 +279,6 @@ func (s *Service) Finalize(ctx context.Context, runID string) (*store.RunRecord,
 		Str("canonicality", canonicality).
 		Time("finalized_at", now).
 		Msg("task finalized")
-	// After the transaction commits, fire the group-complete notifier if this
-	// run became canonical and belongs to a split group. Run in a goroutine so
-	// finalization is not delayed by downstream submission latency.
 	if (canonicality == "canonical" || canonicality == "forced") &&
 		task.SplitGroupID != "" && s.notifyGroupComplete != nil {
 		groupID := task.SplitGroupID
@@ -245,6 +286,94 @@ func (s *Service) Finalize(ctx context.Context, runID string) (*store.RunRecord,
 		go notifier(context.Background(), groupID)
 	}
 	return s.store.Runs().Get(ctx, runID)
+}
+
+var (
+	errPublicationPendingState = errors.New("publication has pending work")
+	errPublicationFailedState  = errors.New("publication has failed work")
+)
+
+// startRouting performs the idempotent publication → routing transition,
+// including the canonicality decision in the same transaction.
+func (s *Service) startRouting(ctx context.Context, run *store.RunRecord) (string, bool, error) {
+	task, err := s.store.Tasks().Get(ctx, run.TaskID)
+	if err != nil {
+		return "", false, err
+	}
+	canonicality := run.Canonicality
+	advanced := false
+	err = s.store.InTx(ctx, func(tx *store.Tx) error {
+		current, err := tx.Runs().Get(ctx, run.RunID)
+		if err != nil {
+			return err
+		}
+		if current.FinalizationStage == "routing" || current.FinalizationStage == "completing" || current.FinalizationStage == "complete" {
+			canonicality = current.Canonicality
+			return nil
+		}
+		if current.FinalizationStage != "publication" {
+			return fmt.Errorf("unexpected finalization stage %q", current.FinalizationStage)
+		}
+		pubs, err := tx.Publications().ListByRun(ctx, run.RunID)
+		if err != nil {
+			return err
+		}
+		for _, p := range pubs {
+			switch p.PublicationState {
+			case store.PublicationStatePending, store.PublicationStatePublishing:
+				return errPublicationPendingState
+			case store.PublicationStateFailed:
+				return errPublicationFailedState
+			}
+		}
+		if canonicality == "" || canonicality == "pending" {
+			canonicality, err = s.decideCanonicalityTx(ctx, tx, current, task)
+			if err != nil {
+				return err
+			}
+		}
+		advanced, err = tx.Runs().StartRouting(ctx, run.RunID, canonicality)
+		return err
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return canonicality, advanced, nil
+}
+
+func (s *Service) decideCanonicalityTx(ctx context.Context, tx *store.Tx, run *store.RunRecord, task *store.TaskRecord) (string, error) {
+	if task.Force {
+		return "forced", nil
+	}
+	if run.ProcessingFingerprint == "" {
+		return "canonical", nil
+	}
+	fp, err := tx.Fingerprints().GetByValue(ctx, run.ProcessingFingerprint)
+	if err != nil {
+		return "", err
+	}
+	won, err := tx.Fingerprints().ClaimCanonical(ctx, fp.FingerprintID, run.RunID)
+	if err != nil {
+		return "", err
+	}
+	if !won {
+		return "duplicate", nil
+	}
+	_ = tx.Canonicality().RecordElection(ctx,
+		fp.FingerprintID, run.RunID, "auto:first-finalize", "system", s.clock().UTC())
+	return "canonical", nil
+}
+
+func (s *Service) logCanonicality(run *store.RunRecord, canonicality string) {
+	runRef := fmt.Sprintf("%s/r%d", run.TaskID, run.RetryIndex)
+	switch canonicality {
+	case "canonical":
+		s.logger.Debug().Str("run_ref", runRef).Str("fingerprint", run.ProcessingFingerprint).Msg("run elected canonical")
+	case "duplicate":
+		s.logger.Warn().Str("run_ref", runRef).Str("fingerprint", run.ProcessingFingerprint).Msg("run is duplicate — fingerprint already owned; downstream tasks will still be triggered")
+	case "forced":
+		s.logger.Info().Str("run_ref", runRef).Msg("run is forced — does not compete for fingerprint ownership")
+	}
 }
 
 // writeJobOrder writes the joborder file to the working root before the
@@ -1091,7 +1220,7 @@ func renderJobOrder(doc map[string]any, format string) ([]byte, error) {
 	}
 }
 
-func (s *Service) buildPublicationRecords(ctx context.Context, run *store.RunRecord, artifacts []*store.ArtifactRecord) ([]*store.PublicationRecord, error) {
+func (s *Service) buildPublicationIntents(ctx context.Context, run *store.RunRecord, artifacts []*store.ArtifactRecord) ([]*store.PublicationRecord, error) {
 	rev, err := s.store.Stations().Get(ctx, run.StationRevisionID)
 	if err != nil {
 		return nil, err
@@ -1103,7 +1232,6 @@ func (s *Service) buildPublicationRecords(ctx context.Context, run *store.RunRec
 	if err := json.Unmarshal([]byte(rev.DeclaredOutputs), &outDefs); err != nil {
 		return nil, fmt.Errorf("parse declared outputs: %w", err)
 	}
-	// Index publish config by file_type for O(1) lookup per artifact.
 	publishByType := map[string]*stations.OutputPublish{}
 	for _, od := range outDefs {
 		if od.Publish != nil {
@@ -1135,11 +1263,27 @@ func (s *Service) buildPublicationRecords(ctx context.Context, run *store.RunRec
 		if mode == "" {
 			mode = "copy"
 		}
-		if err := fileops.PublishObject(art.Path, filepath.Join(s.rollingArchives[pub.RollingArchive], targetPath), mode); err != nil {
-			return nil, err
+		onExisting := pub.OnExisting
+		if onExisting == "" {
+			onExisting = store.OnExistingVerify
 		}
 		now := s.clock().UTC()
-		records = append(records, &store.PublicationRecord{PublicationID: "pub-" + sha12(run.RunID+":"+pub.RollingArchive+":"+name), ArtifactID: art.ArtifactID, ProducingRunID: run.RunID, ArchiveID: pub.RollingArchive, TargetPath: targetPath, ObjectKind: art.ObjectKind, PublicationMode: mode, PublicationState: store.PublicationStatePublished, Size: art.Size, Checksum: art.Checksum, ChecksumAlgo: art.ChecksumAlgo, ChecksumSource: art.ChecksumSource, CreatedAt: now, PublishedAt: nullTime(now)})
+		records = append(records, &store.PublicationRecord{
+			PublicationID:    "pub-" + sha12(run.RunID+":"+pub.RollingArchive+":"+name),
+			ArtifactID:       art.ArtifactID,
+			ProducingRunID:   run.RunID,
+			ArchiveID:        pub.RollingArchive,
+			TargetPath:       targetPath,
+			ObjectKind:       art.ObjectKind,
+			PublicationMode:  mode,
+			PublicationState: store.PublicationStatePending,
+			OnExisting:       onExisting,
+			Size:             art.Size,
+			Checksum:         art.Checksum,
+			ChecksumAlgo:     art.ChecksumAlgo,
+			ChecksumSource:   art.ChecksumSource,
+			CreatedAt:        now,
+		})
 	}
 	return records, nil
 }
