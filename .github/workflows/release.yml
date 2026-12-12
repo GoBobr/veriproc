@@ -37,7 +37,8 @@ jobs:
           node-version: 22
 
       - name: Install OpenSpec CLI
-        run: npm install -g @fission-ai/openspec
+        # Keep release validation aligned with CI and local authoring.
+        run: npm install -g @fission-ai/openspec@1.14.3
 
       - name: Validate specs (strict)
         run: openspec validate --all --strict
