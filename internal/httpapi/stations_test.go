@@ -145,6 +145,14 @@ func TestAPI_Stations_ListAndSummary(t *testing.T) {
 	}
 
 	since := time.Date(2025, 7, 3, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	taskCreatedAt := func(taskID string) string {
+		t.Helper()
+		rec, err := a.st.Tasks().Get(context.Background(), taskID)
+		if err != nil {
+			t.Fatalf("get task %s: %v", taskID, err)
+		}
+		return rec.CreatedAt.UTC().Format(time.RFC3339Nano)
+	}
 	resp, body = getJSONMap(t, a.srv, "/api/v1/stations/summary?since="+since)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("summary status = %d body=%v", resp.StatusCode, body)
@@ -178,6 +186,9 @@ func TestAPI_Stations_ListAndSummary(t *testing.T) {
 			if slot["run_id"] == nil {
 				t.Fatalf("run-backed slot missing run_id: %v", slot)
 			}
+			if got := slot["task_created_at"]; got != taskCreatedAt(completedTaskID) {
+				t.Fatalf("run-backed task_created_at = %#v, want %q", got, taskCreatedAt(completedTaskID))
+			}
 		}
 		if slot["task_id"] == queuedTaskID {
 			seenQueuedTask = true
@@ -186,6 +197,9 @@ func TestAPI_Stations_ListAndSummary(t *testing.T) {
 			}
 			if slot["run_id"] != nil || slot["retry_index"] != nil {
 				t.Fatalf("task-only slot must not have run identity: %v", slot)
+			}
+			if got := slot["task_created_at"]; got != taskCreatedAt(queuedTaskID) {
+				t.Fatalf("task-only task_created_at = %#v, want %q", got, taskCreatedAt(queuedTaskID))
 			}
 		}
 	}

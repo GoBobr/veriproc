@@ -47,6 +47,7 @@ func insertCompletedRun(t *testing.T, st *store.Store, taskID string, terminal t
 		WindowStart:          terminal.Add(-time.Hour), WindowEnd: terminal,
 		State:            "complete",
 		LatestRetryIndex: sql.NullInt64{Int64: 0, Valid: true},
+		CreatedAt:        terminal.Add(-3 * time.Hour),
 	}); err != nil {
 		t.Fatalf("insert task: %v", err)
 	}
@@ -176,6 +177,58 @@ func TestService_SummaryAcceptedNoRunIsTaskOnlyQueuedSlot(t *testing.T) {
 	}
 	if slot.RunID != "" || slot.RetryIndex != nil || slot.TerminalAt != nil {
 		t.Fatalf("task-only slot leaked run identity: %+v", slot)
+	}
+	task, err := st.Tasks().Get(context.Background(), "held-task")
+	if err != nil {
+		t.Fatalf("get task: %v", err)
+	}
+	if slot.TaskCreatedAt == nil || !slot.TaskCreatedAt.Equal(task.CreatedAt) {
+		t.Fatalf("task_created_at = %v, want owning task timestamp %s", slot.TaskCreatedAt, task.CreatedAt)
+	}
+}
+
+// TestService_SummaryRunSlotsShareTaskCreationTime verifies that the
+// summary projects the owning task's timestamp for every retry rather than
+// exposing each run's different creation/terminal times.
+func TestService_SummaryRunSlotsShareTaskCreationTime(t *testing.T) {
+	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
+	st, svc := newSummaryTestStore(t, now)
+	taskID := insertCompletedRun(t, st, "retry-task", now.Add(-time.Hour))
+	task, err := st.Tasks().Get(context.Background(), taskID)
+	if err != nil {
+		t.Fatalf("get task: %v", err)
+	}
+	if err := st.Runs().Insert(context.Background(), &store.RunRecord{
+		RunID: "run-" + taskID + "-r1", TaskID: taskID, RetryIndex: 1,
+		StationRevisionID: revisionID("SCE-1", "sha256:sce1"),
+		WorkingRoot:       "/tmp/wr-" + taskID + "-r1",
+		State:             "failed",
+		CreatedAt:         task.CreatedAt.Add(2 * time.Hour),
+		TerminalAt:        sql.NullTime{Time: now.Add(-5 * time.Minute), Valid: true},
+	}); err != nil {
+		t.Fatalf("insert retry: %v", err)
+	}
+
+	items, err := svc.Summary(context.Background(), now.Add(-7*24*time.Hour), 12)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	var slots []stations.Slot
+	for _, slot := range items[0].Slots {
+		if slot.TaskID == taskID {
+			slots = append(slots, slot)
+		}
+	}
+	if len(slots) != 2 {
+		t.Fatalf("run slots for %s = %d, want 2: %+v", taskID, len(slots), items[0].Slots)
+	}
+	for _, slot := range slots {
+		if slot.TaskCreatedAt == nil || !slot.TaskCreatedAt.Equal(task.CreatedAt) {
+			t.Errorf("retry %d task_created_at = %v, want task creation %s", *slot.RetryIndex, slot.TaskCreatedAt, task.CreatedAt)
+		}
+		if slot.TaskCreatedAt != nil && slot.TerminalAt != nil && slot.TaskCreatedAt.Equal(*slot.TerminalAt) {
+			t.Errorf("run %s used terminal time as task creation time: %v", slot.RunID, slot.TaskCreatedAt)
+		}
 	}
 }
 

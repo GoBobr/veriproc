@@ -26,10 +26,13 @@ type DashboardSlot struct {
 	RunID string   `json:"run_id,omitempty"`
 	// RetryIndex is nil for task-only occupants, making the JSON field
 	// unambiguously absent. Real r0 slots carry a non-nil zero.
-	RetryIndex *int       `json:"retry_index,omitempty"`
-	TaskID     string     `json:"task_id,omitempty"`
-	State      string     `json:"state,omitempty"`
-	TerminalAt *time.Time `json:"terminal_at,omitempty"`
+	RetryIndex *int   `json:"retry_index,omitempty"`
+	TaskID     string `json:"task_id,omitempty"`
+	State      string `json:"state,omitempty"`
+	// TaskCreatedAt is internal ordering input; the browser receives slots
+	// already ordered by the gateway.
+	TaskCreatedAt *time.Time `json:"-"`
+	TerminalAt    *time.Time `json:"terminal_at,omitempty"`
 }
 
 // taskOnlyHiddenRetryIndex is the internal console-local acknowledgment key
@@ -84,13 +87,17 @@ type DashboardInstance struct {
 // by the newer terminal time), so retried tasks cannot crowd out other
 // tasks within the visible slot count.
 //
-// Ordering rule (current/actionable work first so ephemeral completed
-// history cannot crowd it out of the visible slots):
-//  1. running, alphabetical by task ID
-//  2. queued (including accepted tasks with no run), alphabetical by task ID
-//  3. failed/cancelled (not hidden), alphabetical by task ID
-//  4. completed (within visibility timeout), alphabetical by task ID
-//  5. empty slots padding to visibleSlotCount
+// Ordering policies:
+//   - status_grouped (default): running, queued (including accepted tasks
+//     with no run), failed/cancelled, completed, then empty slots; task ID
+//     ascending within each group.
+//   - task_id: all non-empty occupants by task ID ascending, then empty slots.
+//   - created_at: all non-empty occupants by owning task creation time newest
+//     first, task ID ascending for ties, missing timestamps last by task ID,
+//     then empty slots.
+//
+// The optional taskOrder preserves status_grouped for callers that do not
+// supply a policy; the gateway always passes the configured policy.
 //
 // completedVisibility prunes completed slots whose terminal time is older
 // than now-completedVisibility.
@@ -107,7 +114,12 @@ func ExpandStationRow(
 	now time.Time,
 	showCompletedInInterval bool,
 	since time.Time,
+	taskOrder ...TaskOrder,
 ) DashboardStationRow {
+	order := TaskOrderStatusGrouped
+	if len(taskOrder) > 0 && taskOrder[0] != "" {
+		order = taskOrder[0]
+	}
 	row := DashboardStationRow{
 		StationID:    summary.StationID,
 		StationName:  summary.StationName,
@@ -129,11 +141,12 @@ func ExpandStationRow(
 			continue
 		}
 		slot := DashboardSlot{
-			Kind:       SlotKind(s.Kind),
-			RunID:      s.RunID,
-			TaskID:     s.TaskID,
-			State:      s.State,
-			TerminalAt: s.TerminalAt,
+			Kind:          SlotKind(s.Kind),
+			RunID:         s.RunID,
+			TaskID:        s.TaskID,
+			State:         s.State,
+			TaskCreatedAt: s.TaskCreatedAt,
+			TerminalAt:    s.TerminalAt,
 		}
 		if !s.TaskOnly {
 			retryIndex := s.RetryIndex
@@ -167,18 +180,47 @@ func ExpandStationRow(
 		}
 	}
 
-	// Sort each pool alphabetically by TaskID for a stable, predictable
-	// display order.
-	sort.SliceStable(running, func(i, j int) bool { return running[i].TaskID < running[j].TaskID })
-	sort.SliceStable(queued, func(i, j int) bool { return queued[i].TaskID < queued[j].TaskID })
-	sort.SliceStable(completed, func(i, j int) bool { return completed[i].TaskID < completed[j].TaskID })
-	sort.SliceStable(failed, func(i, j int) bool { return failed[i].TaskID < failed[j].TaskID })
-
 	ordered := make([]DashboardSlot, 0, visibleSlotCount)
-	ordered = append(ordered, running...)
-	ordered = append(ordered, queued...)
-	ordered = append(ordered, failed...)
-	ordered = append(ordered, completed...)
+	if order == TaskOrderTaskID || order == TaskOrderCreatedAt {
+		// Alternative modes sort the same filtered, deduplicated occupants
+		// as one collection, independent of status.
+		ordered = append(ordered, running...)
+		ordered = append(ordered, queued...)
+		ordered = append(ordered, failed...)
+		ordered = append(ordered, completed...)
+		if order == TaskOrderTaskID {
+			sort.SliceStable(ordered, func(i, j int) bool {
+				return ordered[i].TaskID < ordered[j].TaskID
+			})
+		} else {
+			sort.SliceStable(ordered, func(i, j int) bool {
+				a, b := ordered[i], ordered[j]
+				switch {
+				case a.TaskCreatedAt == nil && b.TaskCreatedAt == nil:
+					return a.TaskID < b.TaskID
+				case a.TaskCreatedAt == nil:
+					return false
+				case b.TaskCreatedAt == nil:
+					return true
+				case a.TaskCreatedAt.Equal(*b.TaskCreatedAt):
+					return a.TaskID < b.TaskID
+				default:
+					return a.TaskCreatedAt.After(*b.TaskCreatedAt)
+				}
+			})
+		}
+	} else {
+		// Default status_grouped: stable task-ID order inside each status
+		// pool, with actionable work before ephemeral completed history.
+		sort.SliceStable(running, func(i, j int) bool { return running[i].TaskID < running[j].TaskID })
+		sort.SliceStable(queued, func(i, j int) bool { return queued[i].TaskID < queued[j].TaskID })
+		sort.SliceStable(completed, func(i, j int) bool { return completed[i].TaskID < completed[j].TaskID })
+		sort.SliceStable(failed, func(i, j int) bool { return failed[i].TaskID < failed[j].TaskID })
+		ordered = append(ordered, running...)
+		ordered = append(ordered, queued...)
+		ordered = append(ordered, failed...)
+		ordered = append(ordered, completed...)
+	}
 
 	total := len(ordered)
 	if total > visibleSlotCount {
@@ -317,7 +359,7 @@ func (g *Gateway) BuildInstanceDashboard(ctx context.Context, instanceID string,
 		// Augment the summary with tasks that failed immediately (no run was
 		// ever created for them) so the operator has visibility.
 		augmented := g.injectRunlessFailed(ctx, inst, s, since)
-		row := ExpandStationRow(augmented, hidden, instanceID, g.cfg.UI.VisibleSlotCount, g.cfg.UI.CompletedVisibility.D, now, showCompletedInInterval, since)
+		row := ExpandStationRow(augmented, hidden, instanceID, g.cfg.UI.VisibleSlotCount, g.cfg.UI.CompletedVisibility.D, now, showCompletedInInterval, since, g.cfg.UI.TaskOrder)
 		rows = append(rows, row)
 	}
 	view.Stations = rows
@@ -366,20 +408,25 @@ func (g *Gateway) injectRunlessFailed(ctx context.Context, inst *upstreamInstanc
 		if t["latest_retry_index"] != nil {
 			continue
 		}
-		// Respect the since window using the task's created_at.
+		// Respect the since window using the task's created_at and preserve
+		// that task-owned timestamp for created_at ordering.
+		var taskCreatedAt *time.Time
 		if createdStr, ok := t["created_at"].(string); ok {
 			if created, err := time.Parse(time.RFC3339Nano, createdStr); err == nil {
 				if created.Before(since) {
 					continue
 				}
+				tm := created.UTC()
+				taskCreatedAt = &tm
 			}
 		}
 		// Check if hidden.
 		summary.Slots = append(summary.Slots, SummarySlot{
-			Kind:     "failed",
-			TaskID:   taskID,
-			State:    "failed",
-			TaskOnly: true,
+			Kind:          "failed",
+			TaskID:        taskID,
+			State:         "failed",
+			TaskCreatedAt: taskCreatedAt,
+			TaskOnly:      true,
 		})
 	}
 	return summary

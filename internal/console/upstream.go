@@ -212,13 +212,16 @@ func (c *HTTPUpstreamClient) Stations(ctx context.Context) ([]StationListItem, e
 // including r0, always serialize retry_index. A task-only slot has TaskOnly
 // set and omits both run_id and retry_index on the wire.
 type SummarySlot struct {
-	Kind       string     `json:"kind"`
-	RunID      string     `json:"run_id,omitempty"`
-	TaskID     string     `json:"task_id"`
-	RetryIndex int        `json:"-"`
-	State      string     `json:"state"`
-	TerminalAt *time.Time `json:"terminal_at,omitempty"`
-	TaskOnly   bool       `json:"-"`
+	Kind       string `json:"kind"`
+	RunID      string `json:"run_id,omitempty"`
+	TaskID     string `json:"task_id"`
+	RetryIndex int    `json:"-"`
+	State      string `json:"state"`
+	// TaskCreatedAt is the owning task's creation time. It is shared by all
+	// retries and is never replaced by run creation or terminal times.
+	TaskCreatedAt *time.Time `json:"task_created_at,omitempty"`
+	TerminalAt    *time.Time `json:"terminal_at,omitempty"`
+	TaskOnly      bool       `json:"-"`
 }
 
 // MarshalJSON preserves explicit retry_index=0 for real runs while omitting

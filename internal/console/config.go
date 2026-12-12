@@ -77,10 +77,24 @@ type HTTPConfig struct {
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
 }
 
+// TaskOrder selects the console-wide ordering policy for non-empty station
+// row occupants.
+type TaskOrder string
+
+const (
+	TaskOrderStatusGrouped TaskOrder = "status_grouped"
+	TaskOrderTaskID        TaskOrder = "task_id"
+	TaskOrderCreatedAt     TaskOrder = "created_at"
+)
+
 // UIConfig contains dashboard rendering defaults.
 type UIConfig struct {
-	RefreshInterval        time.Duration `yaml:"refresh_interval"`
-	VisibleSlotCount       int           `yaml:"visible_slot_count"`
+	RefreshInterval  time.Duration `yaml:"refresh_interval"`
+	VisibleSlotCount int           `yaml:"visible_slot_count"`
+	// TaskOrder controls dashboard task ordering. Defaults to
+	// status_grouped; accepted values are task_id, created_at, and
+	// status_grouped.
+	TaskOrder              TaskOrder     `yaml:"task_order"`
 	CompletedVisibility    FlexDuration  `yaml:"completed_visibility_timeout"`
 	DefaultStatsSince      time.Duration `yaml:"default_stats_since"`
 	UpstreamSummaryTimeout time.Duration `yaml:"upstream_summary_timeout"`
@@ -190,6 +204,9 @@ func (c *Config) applyDefaults() {
 	if c.UI.VisibleSlotCount == 0 {
 		c.UI.VisibleSlotCount = 12
 	}
+	if c.UI.TaskOrder == "" {
+		c.UI.TaskOrder = TaskOrderStatusGrouped
+	}
 	if !c.UI.CompletedVisibility.Set {
 		c.UI.CompletedVisibility = FlexDuration{D: 30 * time.Second, Set: true}
 	}
@@ -223,6 +240,16 @@ const SchemaVersionExpected = "veriproc.console/v1"
 func (c *Config) Validate() error {
 	if c.SchemaVersion != SchemaVersionExpected {
 		return fmt.Errorf("console: unsupported schema_version %q (want %q)", c.SchemaVersion, SchemaVersionExpected)
+	}
+	// Direct Config construction (as used by embedders and tests) gets the
+	// same default as LoadConfig before validation.
+	if c.UI.TaskOrder == "" {
+		c.UI.TaskOrder = TaskOrderStatusGrouped
+	}
+	switch c.UI.TaskOrder {
+	case TaskOrderTaskID, TaskOrderCreatedAt, TaskOrderStatusGrouped:
+	default:
+		return fmt.Errorf("console: unsupported ui.task_order %q (valid values: task_id, created_at, status_grouped)", c.UI.TaskOrder)
 	}
 	if c.UI.VisibleSlotCount <= 0 {
 		return errors.New("console: ui.visible_slot_count must be positive")

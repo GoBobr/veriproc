@@ -3,6 +3,7 @@ package console
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -45,8 +46,62 @@ instances:
 	if cfg.UI.PageTitle != "VeriProc Operator Console" {
 		t.Errorf("page_title default = %q, want %q", cfg.UI.PageTitle, "VeriProc Operator Console")
 	}
+	if cfg.UI.TaskOrder != TaskOrderStatusGrouped {
+		t.Errorf("task_order default = %q, want %q", cfg.UI.TaskOrder, TaskOrderStatusGrouped)
+	}
 	if len(cfg.Instances[0].AllowedRoots) != 1 {
 		t.Errorf("allowed_roots should default from working_root_base")
+	}
+}
+
+func TestLoadConfig_TaskOrder(t *testing.T) {
+	cases := []struct {
+		name    string
+		value   string // empty means omit ui.task_order
+		want    TaskOrder
+		wantErr bool
+	}{
+		{name: "omitted defaults to status_grouped", want: TaskOrderStatusGrouped},
+		{name: "task_id", value: "task_id", want: TaskOrderTaskID},
+		{name: "created_at", value: "created_at", want: TaskOrderCreatedAt},
+		{name: "status_grouped", value: "status_grouped", want: TaskOrderStatusGrouped},
+		{name: "invalid", value: "slot_order", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ui := ""
+			if tc.value != "" {
+				ui = "ui:\n  task_order: " + tc.value + "\n"
+			}
+			body := `schema_version: veriproc.console/v1
+` + ui + `instances:
+  - id: vp1
+    base_url: http://localhost:8080
+    working_root_base: ` + dir + "\n"
+			p := filepath.Join(dir, "cfg.yaml")
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(p)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected invalid task_order error, got config %+v", cfg.UI)
+				}
+				for _, valid := range []string{"task_id", "created_at", "status_grouped"} {
+					if !strings.Contains(err.Error(), valid) {
+						t.Errorf("error %q does not name accepted value %q", err, valid)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if cfg.UI.TaskOrder != tc.want {
+				t.Errorf("task_order = %q, want %q", cfg.UI.TaskOrder, tc.want)
+			}
+		})
 	}
 }
 
