@@ -159,12 +159,22 @@ func (r *PublicationRepo) RecordStagedIdentity(ctx context.Context, attemptID, c
 // updates the parent publication. Repeating the same terminal result is a
 // no-op; a result from a different claim token is rejected.
 func (r *PublicationRepo) CompleteAttempt(ctx context.Context, req CompletionRequest) error {
+	_, err := r.CompleteAttemptWithTransition(ctx, req)
+	return err
+}
+
+// CompleteAttemptWithTransition is CompleteAttempt plus a report of whether
+// this call actually transitioned the attempt from in_progress to terminal.
+// A duplicate result returns false with a nil error; callers can use that to
+// make terminal side effects such as audit logging exactly-once.
+func (r *PublicationRepo) CompleteAttemptWithTransition(ctx context.Context, req CompletionRequest) (bool, error) {
 	at := req.At
 	if at.IsZero() {
 		at = nowUTC()
 	}
 	at = at.UTC()
-	return r.transact(ctx, func(q querier) error {
+	transitioned := false
+	err := r.transact(ctx, func(q querier) error {
 		var publicationID, token, state string
 		err := q.QueryRowContext(ctx, `
 			SELECT publication_id, claim_token, state
@@ -221,8 +231,16 @@ func (r *PublicationRepo) CompleteAttempt(ctx context.Context, req CompletionReq
 				pubState, nullStr(req.FailureStage), nullStr(req.FailureReason),
 				nullStr(req.VerificationOutcome), req.PreviousTargetMetadata, publicationID)
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		transitioned = true
+		return nil
 	})
+	if err != nil {
+		return false, err
+	}
+	return transitioned, nil
 }
 
 // FailAttempt is a convenience wrapper for a failed result.
@@ -237,15 +255,41 @@ func (r *PublicationRepo) FailAttempt(ctx context.Context, attemptID, claimToken
 	})
 }
 
+// RecoveredPublicationClaim identifies an in-progress attempt that startup
+// recovery returned to pending. It supports audit logging in the control
+// plane without exposing additional database state.
+type RecoveredPublicationClaim struct {
+	PublicationID string
+	AttemptID     string
+	AttemptNumber int
+	OnExisting    string
+}
+
 // RecoverStaleClaims returns publications left in `publishing` by a stopped
 // backend to `pending`, preserving their attempt history. The attempts are
 // marked failed so late results cannot complete them.
 func (r *PublicationRepo) RecoverStaleClaims(ctx context.Context, at time.Time) (int, error) {
+	claims, err := r.RecoverStaleClaimDetails(ctx, at)
+	if err != nil {
+		return 0, err
+	}
+	seen := make(map[string]struct{}, len(claims))
+	for _, claim := range claims {
+		seen[claim.PublicationID] = struct{}{}
+	}
+	return len(seen), nil
+}
+
+// RecoverStaleClaimDetails performs stale-claim recovery and returns the
+// terminalized attempts so the caller can write an audit record. The state
+// transition remains atomic and occurs only once; a second call returns no
+// details.
+func (r *PublicationRepo) RecoverStaleClaimDetails(ctx context.Context, at time.Time) ([]RecoveredPublicationClaim, error) {
 	if at.IsZero() {
 		at = nowUTC()
 	}
 	at = at.UTC()
-	recovered := 0
+	var claims []RecoveredPublicationClaim
 	err := r.transact(ctx, func(q querier) error {
 		rows, err := q.QueryContext(ctx,
 			`SELECT publication_id FROM rolling_archive_publications WHERE publication_state = 'publishing'`)
@@ -267,6 +311,28 @@ func (r *PublicationRepo) RecoverStaleClaims(ctx context.Context, at time.Time) 
 		}
 		rows.Close()
 		for _, id := range ids {
+			attemptRows, err := q.QueryContext(ctx, `
+				SELECT attempt_id, attempt_number, COALESCE(on_existing, 'verify')
+				FROM publication_attempts
+				WHERE publication_id = ? AND state = 'in_progress'
+				ORDER BY attempt_number`, id)
+			if err != nil {
+				return err
+			}
+			for attemptRows.Next() {
+				var claim RecoveredPublicationClaim
+				claim.PublicationID = id
+				if err := attemptRows.Scan(&claim.AttemptID, &claim.AttemptNumber, &claim.OnExisting); err != nil {
+					attemptRows.Close()
+					return err
+				}
+				claims = append(claims, claim)
+			}
+			if err := attemptRows.Err(); err != nil {
+				attemptRows.Close()
+				return err
+			}
+			attemptRows.Close()
 			if _, err := q.ExecContext(ctx, `
 				UPDATE publication_attempts
 				SET state = 'failed', failure_stage = 'recovery',
@@ -275,21 +341,18 @@ func (r *PublicationRepo) RecoverStaleClaims(ctx context.Context, at time.Time) 
 				WHERE publication_id = ? AND state = 'in_progress'`, at, id); err != nil {
 				return err
 			}
-			res, err := q.ExecContext(ctx, `
+			if _, err := q.ExecContext(ctx, `
 				UPDATE rolling_archive_publications
 				SET publication_state = 'pending', failure_stage = 'recovery',
 				    failure_reason = 'publication worker stopped before reporting an outcome',
 				    verification_outcome = 'abandoned'
-				WHERE publication_id = ? AND publication_state = 'publishing'`, id)
-			if err != nil {
+				WHERE publication_id = ? AND publication_state = 'publishing'`, id); err != nil {
 				return err
 			}
-			n, _ := res.RowsAffected()
-			recovered += int(n)
 		}
 		return nil
 	})
-	return recovered, err
+	return claims, err
 }
 
 const attemptSelect = `SELECT attempt_id, publication_id, attempt_number, claim_token, state,

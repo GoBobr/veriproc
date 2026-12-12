@@ -21,6 +21,39 @@ The control plane SHALL persist publication intent before any filesystem effect 
 - **WHEN** one object publication fails and another succeeds
 - **THEN** each publication exposes its own state, attempts, and failure detail
 
+### Requirement: Publication Outcome Log
+
+For every run with publication intents, the control plane SHALL append one line per terminal attempt to `<working_root>/logs/publication.log`. The line SHALL identify the output name, archive target directory/path, publication mode, policy, attempt, and result or failure details. The publication worker and station process SHALL NOT write this file; publication SHALL NOT modify `run_out.log` or `run_err.log`.
+
+#### Scenario: All published outputs are recorded
+- **GIVEN** a run with multiple validated outputs published to an archive
+- **WHEN** each publication reaches a terminal outcome
+- **THEN** `logs/publication.log` contains one line per publication with the output name, resolved target directory, full target path, mode, `on_existing`, and result
+- **AND** a successful result includes `state=published` and its verification outcome
+
+#### Scenario: Failed attempt and retry are logged
+- **GIVEN** a publication that fails under `verify` and is later repaired by an overwrite republish
+- **WHEN** the retry reaches a terminal outcome
+- **THEN** the log contains a failed attempt line with failure stage and reason followed by the successful attempt line
+- **AND** the historical attempt lines remain distinct
+
+#### Scenario: Duplicate result is not logged twice
+- **GIVEN** a terminal publication attempt whose result is delivered twice
+- **WHEN** the second result is processed
+- **THEN** the durable outcome is unchanged and `publication.log` contains one line for that attempt
+
+#### Scenario: Interrupted attempt is logged on recovery
+- **GIVEN** a publication attempt left `in_progress` by a stopped backend
+- **WHEN** startup recovery returns the publication to `pending`
+- **THEN** `publication.log` records the interrupted attempt as failed with `failure_stage=recovery`
+- **AND** repeated recovery does not append duplicate lines
+
+#### Scenario: Processor logs are not modified
+- **GIVEN** a run whose station process has completed and whose outputs are published later
+- **WHEN** publication attempts complete
+- **THEN** neither `logs/run_out.log` nor `logs/run_err.log` receives publication events
+- **AND** `logs/publication.log` is exposed separately as a log artifact
+
 ### Requirement: Asynchronous Publication Execution
 
 Finalization SHALL persist publication intents and return without copying or moving artifact bytes. A bounded asynchronous worker SHALL execute claimed assignments so publication I/O does not occupy the dispatcher. Worker concurrency SHALL be configurable and default to one.

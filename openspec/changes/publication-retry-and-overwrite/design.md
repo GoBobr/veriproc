@@ -126,6 +126,28 @@ The control-plane dispatcher claims pending records and makes assignments availa
 
 Actor identity comes from `auth.PrincipalFromContext` when authentication is enabled and falls back to the existing anonymous subject otherwise. API publication attempts use that subject; console requests additionally retain the console audit row.
 
+### 10. The publication outcome log is control-plane-owned, separate from processor output
+
+The control plane writes `<working_root>/logs/publication.log` when an attempt reaches its terminal outcome. The worker never writes this file and the station process's stdout/stderr files are never modified after finalization. This preserves `run_out.log` and `run_err.log` as the station process's output.
+
+The log is append-only, with one line per terminal publication attempt (not one line per file in a directory). The line is structured key/value text and contains:
+
+- UTC completion timestamp, `run_id`, `task_id`, `retry_index`, `publication_id`, and `attempt`;
+- `output` (the published output/target name), `archive`, `target_dir` (the resolved archive directory), and `target` (the full target path);
+- `mode` (`copy`, `move`, `hardlink`, or `symlink`) and effective `on_existing`;
+- `state` (`published` or `failed`) and `verification` (`verified`, `verified_recorded`, `skipped_existing`, `unverified`, `blocked`, etc.);
+- `failure_stage` and `failure_reason` when present.
+
+For example:
+
+```text
+2026-12-12T20:36:22Z run=run-... task=ghgrem-.../r0 retry=0 publication=pub-... attempt=1 output="result.nc" archive=rolling-orbit target_dir="/archive/..." target="/archive/.../result.nc" mode=hardlink on_existing=verify state=published verification=verified
+```
+
+The control plane appends only when `CompleteAttempt` actually transitions the attempt from `in_progress`; duplicate delivery of an already-recorded result MUST NOT append a second line. Log write failure is reported through the daemon logger but MUST NOT roll back or reverse the durable publication outcome. The file is registered as logical type `log` with a deterministic artifact ID and file type `PUBLICATION_LOG`, and its artifact size is refreshed after each append so existing run-log API/CLI listing can retrieve it.
+
+Task outcome versus attempt history: the file preserves historical attempts, including failed attempts followed by a successful republish. Clients that need only current state continue to use publication summaries; the log is a convenience audit artifact, not the authoritative store.
+
 ## Risks / Trade-offs
 
 - **[Risk] Metadata-only verification cannot prove two independent same-size files contain identical bytes** → report `unverified` and fail closed under `verify`, with explicit `overwrite` as the repair path. No checksum generation or full-content reads are introduced for multi-gigabyte outputs.

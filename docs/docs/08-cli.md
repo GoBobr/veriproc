@@ -145,6 +145,16 @@ veriproc logs <run_ref>
 `artifact list` lists a run's tracked artifacts, optionally filtered by logical type.
 `logs` retrieves the run's log artifacts.
 
+Besides the processor's `run_out.log` and `run_err.log`, a run with publication
+intents exposes a control-plane-owned `publication.log` through the same API.
+It has one line per terminal publication attempt, including the published
+output name, archive target directory and full target path, publication mode
+(`copy`/`move`/`symlink`/`hardlink`), effective `on_existing` policy, attempt
+number, resulting state, and verification outcome. Failed attempts include
+failure stage and reason; a later republish appends a new attempt line while
+preserving the earlier history. Publication events are never appended to the
+processor stdout/stderr logs.
+
 ## 8.7 `cancel` and `promote`
 
 ```bash

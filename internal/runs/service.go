@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -96,6 +97,10 @@ type Service struct {
 	naming              policy.Naming
 	integrity           policy.Integrity
 	logger              zerolog.Logger
+	// publicationLogMu serializes append-and-register updates to each run's
+	// publication.log so concurrent workers cannot interleave lines or race
+	// the log artifact's size metadata.
+	publicationLogMu sync.Mutex
 }
 
 // GroupRegistrar is the optional callback invoked after PrepareRun when a

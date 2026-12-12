@@ -234,6 +234,18 @@ outcomes distinguish `verified`, `verified_recorded`, `mismatch`, `unverified`
 (same-size independent files), and `skipped_existing`; no checksum or full
 content read is implied.
 
+For runs with publication intents, the control plane writes
+`logs/publication.log` and registers it as a log artifact with
+`file_type=PUBLICATION_LOG`. It is listed by `GET /api/v1/runs/{run_id}/logs`
+and its JSON metadata/content can be fetched like any other log artifact. Each
+line records one terminal publication attempt: output name, archive ID,
+resolved target directory, full target path, publication mode, effective
+existing-target policy, attempt number, state, verification outcome, and
+failure stage/reason when applicable. A failed attempt followed by a successful
+republish yields two lines; duplicate delivery of the same terminal result does
+not add another line. These publication events are not appended to
+`run_out.log` or `run_err.log`.
+
 ## 9.8 Maintenance clean
 
 ```http

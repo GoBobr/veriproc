@@ -70,3 +70,41 @@ The test suite SHALL verify publication as a durable, asynchronous, retryable st
 - **GIVEN** a target already selected as a downstream run input
 - **WHEN** overwrite is attempted without force and then with an audited force
 - **THEN** the default attempt leaves bytes unchanged and the forced attempt records actor, reason, and affected downstream references
+
+### Requirement: Publication Outcome Log
+
+Publication attempts SHALL be inspectable through a control-plane-owned `logs/publication.log` without changing processor logs. Verification SHALL cover output names, resolved archive target locations, modes, policies, result states, verification outcomes, failure details, and retry history while ensuring duplicate result delivery cannot duplicate log entries.
+
+#### Scenario: Multiple output publications are logged
+- **GIVEN** a run with multiple published outputs
+- **WHEN** publication completes
+- **THEN** `publication.log` contains one line per output with its output name, target directory, full target path, mode, policy, and successful result
+
+#### Scenario: Failure diagnosis is present
+- **GIVEN** a publication that fails because its existing target is stale or unverifiable
+- **WHEN** `publication.log` is read
+- **THEN** it contains the failed attempt with output name, target directory, mode, failure stage, and failure reason
+- **AND** the run remains diagnosable through existing API state
+
+#### Scenario: Retry appends after failure
+- **GIVEN** a failed publication followed by a successful overwrite retry
+- **WHEN** the retry completes
+- **THEN** a second line is appended with the new attempt number and successful result
+- **AND** the earlier failure line remains unchanged
+
+#### Scenario: Duplicate result does not duplicate log lines
+- **GIVEN** a terminal publication result delivered twice
+- **WHEN** both deliveries are processed
+- **THEN** exactly one log line exists for that attempt
+
+#### Scenario: Interrupted attempt is recoverable and logged
+- **GIVEN** a publication claim left in progress by a stopped backend
+- **WHEN** startup recovery runs
+- **THEN** the attempt is failed with recovery detail and a corresponding `publication.log` line is written
+- **AND** repeated recovery neither changes the publication again nor duplicates the line
+
+#### Scenario: Processor log separation
+- **GIVEN** any run with publication intents
+- **WHEN** publication completes
+- **THEN** `publication.log` records the publication events
+- **AND** neither `run_out.log` nor `run_err.log` contains publication events

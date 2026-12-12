@@ -5,10 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gobobr/veriproc/internal/publication"
 	"github.com/gobobr/veriproc/internal/runs"
 	"github.com/gobobr/veriproc/internal/stations"
 	"github.com/gobobr/veriproc/internal/store"
@@ -73,6 +75,68 @@ func prepareFinalizingPublication(t *testing.T, ctx context.Context, f *fixture,
 	return run
 }
 
+// prepareFinalizingOutputs is the multi-output counterpart of
+// prepareFinalizingPublication for publication-log tests.
+func prepareFinalizingOutputs(t *testing.T, ctx context.Context, f *fixture, stationID string, files map[string]string) *store.RunRecord {
+	t.Helper()
+	submitted, err := f.tasks.Submit(ctx, tasks.SubmitInput{
+		Destination: tasks.Destination{StationID: stationID},
+		Window: tasks.Window{
+			Start: time.Date(2025, 7, 3, 11, 15, 0, 0, time.UTC),
+			End:   time.Date(2025, 7, 3, 11, 30, 0, 0, time.UTC),
+		},
+		Force: true,
+	})
+	if err != nil {
+		t.Fatalf("submit task: %v", err)
+	}
+	run, err := f.runs.PrepareRun(ctx, submitted.Task.TaskID)
+	if err != nil {
+		t.Fatalf("prepare run: %v", err)
+	}
+	outDir := filepath.Join(run.WorkingRoot, "output")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, payload := range files {
+		if err := os.WriteFile(filepath.Join(outDir, name), []byte(payload), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UTC()
+	if err := f.st.Runs().MarkDispatched(ctx, run.RunID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.Runs().MarkRunning(ctx, run.RunID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.Runs().MarkReadyForFinalization(ctx, run.RunID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.runs.Finalize(ctx, run.RunID); !errors.Is(err, runs.ErrPublicationPending) {
+		t.Fatalf("finalize error = %v, want ErrPublicationPending", err)
+	}
+	return run
+}
+
+func readPublicationLog(t *testing.T, run *store.RunRecord) string {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(run.WorkingRoot, "logs", "publication.log"))
+	if err != nil {
+		t.Fatalf("read publication.log: %v", err)
+	}
+	return string(body)
+}
+
+func publicationLogLines(t *testing.T, run *store.RunRecord) []string {
+	t.Helper()
+	body := strings.TrimSpace(readPublicationLog(t, run))
+	if body == "" {
+		return nil
+	}
+	return strings.Split(body, "\n")
+}
+
 func TestPublication_FinalizePersistsIntentWithoutCopyAndWorkerCompletes(t *testing.T) {
 	ctx := context.Background()
 	f, _ := publicationFixture(t, store.OnExistingVerify)
@@ -121,6 +185,180 @@ func TestPublication_FinalizePersistsIntentWithoutCopyAndWorkerCompletes(t *test
 	}
 }
 
+func TestPublication_LogRecordsAllOutputsTargetModeAndResult(t *testing.T) {
+	ctx := context.Background()
+	f := newFixtureWithSpecs(t, stations.Spec{
+		StationID: "SCENE-L2", StationName: "SCE_2",
+		ContentHash: "sha256:publication-log-multi", SchemaVersion: "veriproc.station/v1",
+		Outputs: []stations.OutputDefinition{
+			{
+				Name: "result.json", FileType: "RESULT", Required: true,
+				Publish: &stations.OutputPublish{
+					RollingArchive: "hot", Mode: "copy", OnExisting: store.OnExistingVerify,
+				},
+			},
+			{
+				Name: "preview.dat", FileType: "PREVIEW", Required: true,
+				Publish: &stations.OutputPublish{
+					RollingArchive: "hot", Mode: "hardlink", OnExisting: store.OnExistingSkip,
+				},
+			},
+		},
+	})
+	run := prepareFinalizingOutputs(t, ctx, f, "SCENE-L2", map[string]string{
+		"result.json": `{"run":1}`,
+		"preview.dat": "preview",
+	})
+	pub := newTestPublisher(f.runs, map[string]string{"hot": f.archiveDir})
+	if _, err := pub.Tick(ctx); err != nil {
+		t.Fatalf("publisher tick: %v", err)
+	}
+
+	lines := publicationLogLines(t, run)
+	if len(lines) != 2 {
+		t.Fatalf("publication.log lines = %d, want 2:\n%s", len(lines), strings.Join(lines, "\n"))
+	}
+	log := strings.Join(lines, "\n")
+	for _, want := range []string{
+		"run=" + run.RunID,
+		"task=" + run.TaskID,
+		"retry=0",
+		`output="result.json"`,
+		`output="preview.dat"`,
+		"archive=hot",
+		"target_dir=" + strconv.Quote(f.archiveDir),
+		"target=" + strconv.Quote(filepath.Join(f.archiveDir, "result.json")),
+		"target=" + strconv.Quote(filepath.Join(f.archiveDir, "preview.dat")),
+		"mode=copy",
+		"mode=hardlink",
+		"on_existing=verify",
+		"on_existing=skip",
+		"state=published",
+		"verification=verified",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("publication.log missing %q:\n%s", want, log)
+		}
+	}
+	for _, line := range lines {
+		if strings.Contains(line, `output="result.json"`) && !strings.Contains(line, "mode=copy") {
+			t.Errorf("result mode missing from line: %s", line)
+		}
+		if strings.Contains(line, `output="preview.dat"`) && !strings.Contains(line, "mode=hardlink") {
+			t.Errorf("preview mode missing from line: %s", line)
+		}
+	}
+
+	// The log is a separate logical artifact with current size metadata.
+	arts, err := f.st.Artifacts().ListByRun(ctx, run.RunID, "log")
+	if err != nil {
+		t.Fatalf("list artifacts: %v", err)
+	}
+	logPath := filepath.Join(run.WorkingRoot, "logs", "publication.log")
+	var found *store.ArtifactRecord
+	for _, art := range arts {
+		if art.FileType == "PUBLICATION_LOG" {
+			found = art
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("publication log artifact missing from log artifacts: %#v", arts)
+	}
+	info, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found.Path != logPath || found.Size != info.Size() || found.Size == 0 {
+		t.Errorf("publication log artifact = path %q size %d, want path %q size %d",
+			found.Path, found.Size, logPath, info.Size())
+	}
+
+	// Processor stdout/stderr must not be used for publication events.
+	for _, name := range []string{"run_out.log", "run_err.log"} {
+		body, err := os.ReadFile(filepath.Join(run.WorkingRoot, "logs", name))
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "publication=") {
+			t.Errorf("%s contains publication events:\n%s", name, body)
+		}
+	}
+}
+
+func TestPublication_LogDuplicateResultDoesNotDuplicateLine(t *testing.T) {
+	ctx := context.Background()
+	f, _ := publicationFixture(t, store.OnExistingVerify)
+	run := prepareFinalizingPublication(t, ctx, f, `{"run":1}`)
+	adapter := runs.NewPublicationWorkerAdapter(f.runs)
+	assignment, err := adapter.Next(ctx)
+	if err != nil || assignment == nil {
+		t.Fatalf("next assignment = %#v, err=%v", assignment, err)
+	}
+	assignment.Target = filepath.Join(f.archiveDir, assignment.TargetPath)
+	result := publication.Execute(ctx, *assignment, adapter)
+	if !result.Success {
+		t.Fatalf("execute result = %#v", result)
+	}
+	if err := adapter.Submit(ctx, result); err != nil {
+		t.Fatalf("first submit: %v", err)
+	}
+	if err := adapter.Submit(ctx, result); err != nil {
+		t.Fatalf("duplicate submit: %v", err)
+	}
+	lines := publicationLogLines(t, run)
+	if len(lines) != 1 {
+		t.Fatalf("duplicate result produced %d log lines, want 1:\n%s", len(lines), strings.Join(lines, "\n"))
+	}
+	if !strings.Contains(lines[0], "attempt=1") || !strings.Contains(lines[0], "state=published") {
+		t.Fatalf("unexpected publication.log line: %s", lines[0])
+	}
+}
+
+func TestPublication_LogIncludesRecoveredInterruptedAttempt(t *testing.T) {
+	ctx := context.Background()
+	f, _ := publicationFixture(t, store.OnExistingVerify)
+	run := prepareFinalizingPublication(t, ctx, f, `{"run":1}`)
+	pubs, err := f.st.Publications().ListByRun(ctx, run.RunID)
+	if err != nil || len(pubs) != 1 {
+		t.Fatalf("publications = %#v, err=%v", pubs, err)
+	}
+	at := time.Now().UTC()
+	_, won, err := f.st.Publications().Claim(ctx, store.ClaimRequest{
+		PublicationID: pubs[0].PublicationID,
+		AttemptID:     "attempt-interrupted",
+		ClaimToken:    "token-interrupted",
+		At:            at,
+	})
+	if err != nil || !won {
+		t.Fatalf("claim = won %v err=%v", won, err)
+	}
+	recovered, err := f.runs.RecoverPublicationClaims(ctx, at)
+	if err != nil || recovered != 1 {
+		t.Fatalf("recovered = %d, err=%v", recovered, err)
+	}
+	lines := publicationLogLines(t, run)
+	if len(lines) != 1 {
+		t.Fatalf("recovery log lines = %d, want 1:\n%s", len(lines), strings.Join(lines, "\n"))
+	}
+	for _, want := range []string{
+		"attempt=1", "state=failed", "verification=abandoned",
+		`failure_stage="recovery"`, `failure_reason="publication worker stopped before reporting an outcome"`,
+		"target_dir=" + strconv.Quote(f.archiveDir),
+	} {
+		if !strings.Contains(lines[0], want) {
+			t.Errorf("recovery log line missing %q: %s", want, lines[0])
+		}
+	}
+	// Recovery is one-shot; repeated calls must not duplicate the line.
+	if recovered, err := f.runs.RecoverPublicationClaims(ctx, at); err != nil || recovered != 0 {
+		t.Fatalf("second recovery = %d, %v; want 0", recovered, err)
+	}
+	if lines := publicationLogLines(t, run); len(lines) != 1 {
+		t.Fatalf("second recovery duplicated log lines:\n%s", strings.Join(lines, "\n"))
+	}
+}
+
 func TestPublication_VerifyConflictAndOverwriteResumeFinalizationOnce(t *testing.T) {
 	ctx := context.Background()
 	f, _ := publicationFixture(t, store.OnExistingVerify)
@@ -146,6 +384,20 @@ func TestPublication_VerifyConflictAndOverwriteResumeFinalizationOnce(t *testing
 	if blocked.State != "finalizing" || blocked.FinalizationStage != "publication" || blocked.FailureStage != "publication" {
 		t.Fatalf("blocked run = state %q stage %q failure_stage %q reason=%q",
 			blocked.State, blocked.FinalizationStage, blocked.FailureStage, blocked.FailureReason)
+	}
+	failedLines := publicationLogLines(t, second)
+	if len(failedLines) != 1 {
+		t.Fatalf("failed publication log lines = %d, want 1:\n%s", len(failedLines), strings.Join(failedLines, "\n"))
+	}
+	for _, want := range []string{
+		"attempt=1", `output="result.json"`, "mode=copy",
+		"target_dir=" + strconv.Quote(f.archiveDir),
+		"target=" + strconv.Quote(filepath.Join(f.archiveDir, "result.json")),
+		"state=failed", "verification=mismatch", "failure_stage=",
+	} {
+		if !strings.Contains(failedLines[0], want) {
+			t.Errorf("failed publication log line missing %q: %s", want, failedLines[0])
+		}
 	}
 	target := filepath.Join(f.archiveDir, "result.json")
 	if body, _ := os.ReadFile(target); string(body) != "first-long" {
@@ -178,6 +430,20 @@ func TestPublication_VerifyConflictAndOverwriteResumeFinalizationOnce(t *testing
 	done, _ := f.st.Runs().Get(ctx, second.RunID)
 	if done.State != "complete" || done.FinalizationStage != "complete" || done.FailureStage != "" {
 		t.Fatalf("repaired run = state %q stage %q failure %q", done.State, done.FinalizationStage, done.FailureStage)
+	}
+	retryLines := publicationLogLines(t, second)
+	if len(retryLines) != 2 {
+		t.Fatalf("retry publication log lines = %d, want 2:\n%s", len(retryLines), strings.Join(retryLines, "\n"))
+	}
+	if !strings.Contains(retryLines[0], "attempt=1") || !strings.Contains(retryLines[0], "state=failed") {
+		t.Errorf("first attempt line was not preserved: %s", retryLines[0])
+	}
+	for _, want := range []string{
+		"attempt=2", "on_existing=overwrite", "state=published", "verification=verified",
+	} {
+		if !strings.Contains(retryLines[1], want) {
+			t.Errorf("retry publication log line missing %q: %s", want, retryLines[1])
+		}
 	}
 	tasksAfter, _ := f.st.Tasks().List(ctx, store.ListFilter{Limit: 100})
 	runsAfter, _ := f.st.Runs().List(ctx, store.RunListFilter{TaskID: second.TaskID})
@@ -239,6 +505,16 @@ func TestPublication_SameSizeUnverifiedAndSkipPreservesTarget(t *testing.T) {
 	done, _ := f.st.Runs().Get(ctx, second.RunID)
 	if done.State != "complete" {
 		t.Fatalf("skip did not unblock run: %q", done.State)
+	}
+	skipLines := publicationLogLines(t, second)
+	if len(skipLines) != 2 {
+		t.Fatalf("skip publication log lines = %d, want 2:\n%s", len(skipLines), strings.Join(skipLines, "\n"))
+	}
+	last := skipLines[len(skipLines)-1]
+	for _, want := range []string{"attempt=2", "on_existing=skip", "state=published", "verification=skipped_existing"} {
+		if !strings.Contains(last, want) {
+			t.Errorf("skip publication log line missing %q: %s", want, last)
+		}
 	}
 }
 

@@ -205,7 +205,7 @@ func run(args []string) error {
 	// M6: asynchronous rolling-archive publication data plane. The control
 	// plane (runs service) owns claims/attempts/finalization; the publisher
 	// owns bounded byte-copy work and never receives the store.
-	recovered, err := st.Publications().RecoverStaleClaims(context.Background(), time.Now().UTC())
+	recovered, err := runsSvc.RecoverPublicationClaims(context.Background(), time.Now().UTC())
 	if err != nil {
 		return err
 	}

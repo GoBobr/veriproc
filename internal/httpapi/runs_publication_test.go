@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,6 +110,45 @@ func TestAPI_RunArtifacts_PublicationStatus_5_5_6(t *testing.T) {
 		}
 		if first["published_at"] == nil {
 			t.Errorf("published_at missing on published publication")
+		}
+	}
+
+	// The control-plane-owned publication.log is exposed through the existing
+	// run log API and retrievable by artifact content.
+	resp, body = getJSONMap(t, a.srv, "/api/v1/runs/"+tk.LatestRunID+"/logs")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("logs status = %d body=%v", resp.StatusCode, body)
+	}
+	logItems, _ := body["items"].([]any)
+	var pubLog map[string]any
+	for _, raw := range logItems {
+		m := raw.(map[string]any)
+		if m["file_type"] == "PUBLICATION_LOG" {
+			pubLog = m
+			break
+		}
+	}
+	if pubLog == nil {
+		t.Fatalf("publication.log missing from log artifacts: %v", logItems)
+	}
+	if pubLog["logical_type"] != "log" || pubLog["path"] == "" {
+		t.Errorf("publication.log metadata = %v", pubLog)
+	}
+	if size, _ := pubLog["size"].(float64); size <= 0 {
+		t.Errorf("publication.log size = %v, want > 0", pubLog["size"])
+	}
+	logID, _ := pubLog["artifact_id"].(string)
+	resp, err := a.srv.Client().Get(a.srv.URL + "/api/v1/artifacts/" + logID + "/content")
+	if err != nil {
+		t.Fatalf("get publication.log content: %v", err)
+	}
+	logBody := readAll(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("publication.log content status = %d body=%s", resp.StatusCode, logBody)
+	}
+	for _, want := range []string{`output="run_out.log"`, "mode=copy", "state=published"} {
+		if !strings.Contains(string(logBody), want) {
+			t.Errorf("publication.log missing %q:\n%s", want, logBody)
 		}
 	}
 }

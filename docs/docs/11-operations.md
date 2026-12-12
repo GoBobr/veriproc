@@ -65,6 +65,26 @@ never copies bytes inline. Select individual publications with `--publication`, 
 the policy with `--on-existing verify|overwrite|skip`, and supply `--force --reason "…"`
 for an audited overwrite of a target already consumed as a downstream input.
 
+Inspect publication outcomes in the run's `logs/publication.log` (also exposed
+by `veriproc logs TASK_ID/rN` as a `PUBLICATION_LOG` artifact). It is written by
+the control plane, not the station process, with one key/value line per terminal
+attempt:
+
+```text
+2026-12-12T20:36:22Z run=run-... task=ghgrem-... retry=0 publication=pub-... attempt=1 \
+  output="product.nc" archive=rolling-orbit target_dir="/archive/..." \
+  target="/archive/.../product.nc" mode=hardlink on_existing=verify \
+  state=published verification=verified
+```
+
+All published outputs are listed individually. Failed attempts include
+`failure_stage` and `failure_reason`; retry attempts are appended so the
+history shows what changed. Duplicate result delivery does not duplicate a
+line. `run_out.log` and `run_err.log` remain processor-only and do not receive
+publication events. A failure to write this auxiliary log is reported in the
+daemon log but does not reverse the durable publication outcome; the API
+publication records remain authoritative.
+
 ## 11.3 Retries
 
 A retry creates a new run for an existing task with the next retry index (`r1`, `r2`, …):
@@ -175,3 +195,5 @@ daemon flips readiness to `not_ready` first, so load balancers drain it before i
 - Each request carries a correlation ID (`X-Correlation-ID`) threaded through logs.
 - Run/job records, manifests, artifacts, and provenance links provide an audit trail; the
   working root holds the durable job order, inputs, outputs, and logs for any run.
+  `logs/publication.log` is the control-plane-owned publication audit; `run_out.log`
+  and `run_err.log` remain the station process's stdout/stderr.

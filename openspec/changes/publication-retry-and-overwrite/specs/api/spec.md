@@ -55,6 +55,22 @@ Publication summaries SHALL expose state, effective `on_existing`, attempt count
 - **WHEN** the publication summary is queried
 - **THEN** it exposes successful state, `skipped_existing` verification outcome, effective `skip` policy, and the preserved target metadata without claiming a byte match
 
+### Requirement: Publication Outcome Log
+
+For a run with publication intents, existing run and artifact/log endpoints SHALL expose the control-plane-owned `publication.log` as logical type `log`, file type `PUBLICATION_LOG`. Its content SHALL provide output name, archive target directory/path, mode, effective policy, attempt, result, and failure details for every terminal publication attempt.
+
+#### Scenario: Publication log is retrievable through existing APIs
+- **GIVEN** a run whose outputs have been published
+- **WHEN** the run's log artifacts or artifact metadata are queried
+- **THEN** `publication.log` is listed as a log artifact with its current size and retrievable path/content
+- **AND** its content contains the required fields for every published output
+
+#### Scenario: Publication history includes failures and retries
+- **GIVEN** a failed publication followed by a successful retry
+- **WHEN** `publication.log` is retrieved
+- **THEN** it contains both terminal attempt records with their outputs, target locations, modes, and results
+- **AND** the processor's `run_out.log` and `run_err.log` do not contain those publication events
+
 ## MODIFIED Requirements
 
 ### Requirement: Run Detail Representation

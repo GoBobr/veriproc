@@ -40,3 +40,18 @@
 - **GIVEN** a run whose outputs were never validated
 - **WHEN** `run republish` is invoked
 - **THEN** the server rejection is surfaced with an appropriate failure exit code
+
+### Requirement: Publication Outcome Log
+
+`veriproc logs <task_id>/r<retry_index>` SHALL expose `publication.log` alongside processor logs through the API, without direct working-root access. The log SHALL show each publication's output name, target directory, full target path, mode, result, and failure details where applicable. Output selection/formatting MUST NOT mutate the log.
+
+#### Scenario: Operator retrieves publication log
+- **GIVEN** a run with completed publication attempts
+- **WHEN** `veriproc logs <task_id>/r0` is invoked
+- **THEN** the log artifact list includes `publication.log` with its API-served content
+- **AND** the operator can distinguish it from `run_out.log` and `run_err.log`
+
+#### Scenario: Failure output names target and reason
+- **GIVEN** a publication that failed under default verification
+- **WHEN** the publication log is read
+- **THEN** the output name, target directory, mode, failure state, failure stage, and failure reason are present

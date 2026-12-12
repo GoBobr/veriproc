@@ -84,7 +84,7 @@ func (s *Service) nextPublicationAssignment(ctx context.Context) (*publication.A
 func (s *Service) prepareAssignment(ctx context.Context, p *store.PublicationRecord, attempt *store.PublicationAttempt) (*publication.Assignment, bool, error) {
 	fail := func(stage, outcome, reason, refs string) (*publication.Assignment, bool, error) {
 		at := s.clock().UTC()
-		_ = s.store.Publications().CompleteAttempt(ctx, store.CompletionRequest{
+		_, _ = s.completeAndLogPublicationAttempt(ctx, p, attempt, store.CompletionRequest{
 			AttemptID:           attempt.AttemptID,
 			ClaimToken:          attempt.ClaimToken,
 			Success:             false,
@@ -171,7 +171,7 @@ func (s *Service) submitPublicationResult(ctx context.Context, result publicatio
 	if verification == "" {
 		verification = "unverified"
 	}
-	if err := s.store.Publications().CompleteAttempt(ctx, store.CompletionRequest{
+	if _, err := s.completeAndLogPublicationAttempt(ctx, p, nil, store.CompletionRequest{
 		AttemptID:              result.AttemptID,
 		ClaimToken:             result.ClaimToken,
 		Success:                result.Success,

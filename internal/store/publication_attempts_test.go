@@ -160,6 +160,37 @@ func TestPublicationAttempts_ClaimCompleteAndRetry(t *testing.T) {
 	}
 }
 
+func TestPublicationAttempts_CompleteReportsActualTransition(t *testing.T) {
+	f := newPublicationFixture(t)
+	ctx := context.Background()
+	repo := f.store.Publications()
+	at := time.Date(2026, 12, 11, 10, 2, 30, 0, time.UTC)
+	attempt, won, err := repo.Claim(ctx, ClaimRequest{
+		PublicationID: f.pubID, AttemptID: "attempt-transition", ClaimToken: "token-transition", At: at,
+	})
+	if err != nil || !won {
+		t.Fatalf("claim = won %v err %v", won, err)
+	}
+	req := CompletionRequest{
+		AttemptID: attempt.AttemptID, ClaimToken: attempt.ClaimToken,
+		Success: true, VerificationOutcome: "verified", At: at,
+	}
+	transitioned, err := repo.CompleteAttemptWithTransition(ctx, req)
+	if err != nil {
+		t.Fatalf("first complete: %v", err)
+	}
+	if !transitioned {
+		t.Fatal("first completion did not report a transition")
+	}
+	transitioned, err = repo.CompleteAttemptWithTransition(ctx, req)
+	if err != nil {
+		t.Fatalf("duplicate complete: %v", err)
+	}
+	if transitioned {
+		t.Fatal("duplicate completion must report no transition")
+	}
+}
+
 func TestPublicationAttempts_SkipCompletesWithoutTargetMutation(t *testing.T) {
 	f := newPublicationFixture(t)
 	ctx := context.Background()
@@ -195,9 +226,15 @@ func TestPublicationAttempts_RecoverStaleClaims(t *testing.T) {
 	if _, won, err := repo.Claim(ctx, ClaimRequest{PublicationID: f.pubID, AttemptID: "attempt-stale", ClaimToken: "token-stale", At: at}); err != nil || !won {
 		t.Fatalf("claim = %v %v", won, err)
 	}
-	n, err := repo.RecoverStaleClaims(ctx, at)
-	if err != nil || n != 1 {
-		t.Fatalf("recover = %d, %v", n, err)
+	claims, err := repo.RecoverStaleClaimDetails(ctx, at)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("recover claims = %#v, %v", claims, err)
+	}
+	if claims[0].PublicationID != f.pubID || claims[0].AttemptID != "attempt-stale" || claims[0].AttemptNumber != 1 || claims[0].OnExisting != OnExistingVerify {
+		t.Fatalf("recovered claim = %+v", claims[0])
+	}
+	if n, err := repo.RecoverStaleClaims(ctx, at); err != nil || n != 0 {
+		t.Fatalf("second recovery = %d, %v; want no repeated terminalization", n, err)
 	}
 	parent, _ := repo.Get(ctx, f.pubID)
 	if parent.PublicationState != PublicationStatePending || parent.FailureStage != "recovery" {

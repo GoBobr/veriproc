@@ -69,6 +69,27 @@ func (r *ArtifactRepo) Get(ctx context.Context, artifactID string) (*ArtifactRec
 	return scanArtifact(row)
 }
 
+// UpdateSize refreshes the recorded size/availability of an existing
+// artifact after its backing file grows. It is used for control-plane-owned
+// append-only logs (for example publication.log); it does not change the
+// artifact's identity, path, checksum, or creation metadata.
+func (r *ArtifactRepo) UpdateSize(ctx context.Context, artifactID string, size int64) error {
+	res, err := r.q.ExecContext(ctx,
+		`UPDATE artifacts SET size = ?, availability = 'available' WHERE artifact_id = ?`,
+		size, artifactID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // ListByRun returns all artifacts produced by a run.
 func (r *ArtifactRepo) ListByRun(ctx context.Context, runID, logicalType string) ([]*ArtifactRecord, error) {
 	q := artifactSelect + ` WHERE producing_run_id = ?`
