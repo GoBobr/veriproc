@@ -89,7 +89,8 @@ without losing core controls.
 
 Each station row SHALL render a fixed station label on the left, a strip of a configurable number of
 visible execution slots (default 12) with at most one non-empty box per task, and per-interval
-success and failure counters on the right.
+success and failure counters on the right. A console-wide `ui.task_order` setting SHALL select the
+ordering policy for non-empty task occupants.
 
 #### Scenario: Slot semantics and colors
 
@@ -107,15 +108,52 @@ success and failure counters on the right.
 
 #### Scenario: Deterministic slot ordering
 
-- **GIVEN** visible slot occupants (one per task)
+- **GIVEN** `ui.task_order` is `status_grouped` and visible task occupants (one per task) exist
 - **WHEN** they are ordered
 - **THEN** the ordering MUST be deterministic and current/actionable work MUST precede ephemeral completed
   history: tasks with running runs, queued or accepted tasks including task-only accepted tasks, failed or
   cancelled tasks still visible, completed tasks within the visibility timeout, then empty slots
-- **AND** if an occupant lacks terminal or creation timestamps the gateway MAY use another stable deterministic
-  fallback such as upstream list order, task ID, or retry index
+- **AND** task occupants within each status group MUST be ordered by task ID ascending
 - **AND** this ordering MUST be applied before visible-slot truncation so accepted task-only occupancy and
   actionable failures are not hidden behind completed history
+
+#### Scenario: Status-independent task ID ordering
+
+- **GIVEN** `ui.task_order` is `task_id` and visible task occupants include tasks with different statuses
+- **WHEN** they are ordered
+- **THEN** all non-empty task occupants MUST be ordered by task ID ascending regardless of status, followed
+  by empty slots
+- **AND** a task changing status MUST NOT change its position relative to other task IDs
+- **AND** task-only occupants MUST sort by the same task-ID key as run-backed occupants
+
+#### Scenario: Newest-first task creation ordering
+
+- **GIVEN** `ui.task_order` is `created_at` and visible task occupants have task creation timestamps
+- **WHEN** they are ordered
+- **THEN** all non-empty task occupants MUST be ordered by task creation time newest first, regardless of status
+- **AND** occupants with equal creation timestamps MUST be ordered by task ID ascending
+- **AND** retrying a task with a newer run MUST NOT change its position because ordering uses the task creation
+  time, not the run creation time
+- **AND** empty slots MUST follow all non-empty task occupants
+
+#### Scenario: Missing task timestamps are deterministic
+
+- **GIVEN** `ui.task_order` is `created_at` and a task occupant lacks a task creation timestamp, as may occur
+  when the console reads an older upstream summary
+- **WHEN** the row is ordered
+- **THEN** occupants with timestamps MUST appear first in newest-first order
+- **AND** occupants without timestamps MUST follow them, ordered by task ID ascending
+- **AND** a task MUST NOT use its run creation time or terminal time as a substitute task creation timestamp
+
+#### Scenario: Ordering preserves visibility and overflow semantics
+
+- **GIVEN** any configured `ui.task_order` mode
+- **WHEN** the station row is assembled
+- **THEN** hidden-acknowledgment, completed visibility, and latest-run-per-task deduplication MUST be applied
+  before ordering
+- **AND** the configured ordering MUST be applied before visible-slot truncation
+- **AND** the overflow badge MUST continue to count all visible non-empty task occupants beyond the visible
+  slot count in every mode
 
 #### Scenario: Overflow badge
 
@@ -244,7 +282,8 @@ browser, and a quick-view pane.
 - **WHEN** the header is rendered
 - **THEN** it MUST display `task_id`, current selected run reference, station identifier, task window start
   and end, run state, upstream instance identifier, working-root path when access policy allows, and
-  links or buttons for cancel, retry, delete task, delete current run, and refresh when authorized
+  links or buttons for cancel, retry, repeat publication, delete task, delete current run, and refresh when
+  authorized
 
 #### Scenario: Task and run delete buttons
 
@@ -349,11 +388,11 @@ for batch run operations.
 
 ### Requirement: Gateway Configuration
 
-The console gateway SHALL load a dedicated configuration file (`veriproc.console/v1` schema) defining
-HTTP bind address and TLS settings, console-local authentication sources, the list of managed instances
-with per-instance upstream base URL and credentials reference, per-instance shared-filesystem working-root
-base, dashboard defaults, console SQLite database path and migration policy, and optional frontend bundle
-directory, session settings, and audit-retention settings.
+The console gateway SHALL load a dedicated `veriproc.console/v1` configuration file defining HTTP bind
+and TLS settings, console-local authentication, managed instances with upstream base URLs and credential
+references, per-instance shared-filesystem working-root bases, dashboard defaults including task ordering,
+the console SQLite path and migration policy, and optional frontend bundle, session, and audit-retention
+settings.
 
 #### Scenario: Secret handling
 
@@ -368,11 +407,33 @@ directory, session settings, and audit-retention settings.
 - **WHEN** the gateway accesses them
 - **THEN** it SHOULD have read-only access and SHOULD NOT require write access to those roots
 
+#### Scenario: Console-wide task order
+
+- **GIVEN** gateway configuration using the `ui.task_order` key with a supported value
+- **WHEN** the console builds dashboards for its managed instances
+- **THEN** the gateway MUST apply that single policy to every managed instance
+- **AND** the setting MUST NOT be duplicated inside individual instance entries
+
+#### Scenario: Omitted task order defaults to status grouping
+
+- **GIVEN** a console configuration in which `ui.task_order` is omitted
+- **WHEN** the console starts
+- **THEN** it MUST use `status_grouped`, preserving the existing dashboard behavior
+
+#### Scenario: Invalid task order rejected
+
+- **GIVEN** a console configuration with an unsupported `ui.task_order` value
+- **WHEN** the console loads its configuration
+- **THEN** startup validation MUST reject the value with an error naming `task_id`, `created_at`, and
+  `status_grouped`
+
 **Additional normative rules for this requirement:**
 
 - dashboard defaults MUST include visible slot count, completed-run visibility timeout, refresh interval,
   station activity page size, and the console page title (browser tab title and top-bar heading,
   default `VeriProc Operator Console`, configurable via the `ui.page_title` key)
+- `ui.task_order` MUST accept only `task_id`, `created_at`, and `status_grouped`, and MUST default to
+  `status_grouped` when omitted
 
 ### Requirement: Console SQLite Data Model
 
@@ -471,6 +532,9 @@ many upstream calls. The minimum endpoints are:
 - `POST /api/console/instances/{instance_id}/stations/{station_id}/submissions`
 - `GET /api/console/instances/{instance_id}/stations/{station_id}/config`
 - `POST /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/cancel`
+- `POST /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/republish` (enqueues
+  publication for the selected run; relays `202 Accepted` and per-publication queued/current states;
+  operator authorized)
 - `POST /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/hide?station_id=...`
 - `POST /api/console/instances/{instance_id}/tasks/{task_id}/retry`
 - `DELETE /api/console/instances/{instance_id}/tasks/{task_id}` (proxies upstream task deletion; supports
@@ -480,6 +544,8 @@ many upstream calls. The minimum endpoints are:
 - `GET /api/console/instances/{instance_id}/tasks/{task_id}`
 - `GET /api/console/instances/{instance_id}/tasks/{task_id}/runs`
 - `GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/tree`
+- `GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/artifacts` (relays
+  upstream artifact metadata including publication summaries for the selected run)
 - `GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/file?path=...`
 - `GET /api/console/instances/{instance_id}/stations/{station_id}/runs?limit=...&cursor=...&sort=...&order=...`
 
@@ -1382,3 +1448,71 @@ Task-only boxes and station activity rows SHALL expose actions that are valid wi
 - **WHEN** the operator selects all or deletes/cancels selected runs
 - **THEN** only run-backed rows are selected or targeted
 - **AND** no request is sent to an endpoint using a fabricated run identity
+
+### Requirement: Run Republication Action
+
+Operators SHALL be offered repeat-publication for eligible runs; viewers MUST NOT see or invoke it. Actions SHALL support explicit policy, force reason, queued/terminal outcomes, and audit without waiting for copies. The station view SHALL provide group repeat-publish with per-run outcomes; eligible states are `complete`, `failed`, and `finalizing`, while ineligible rows are reported as skipped. Publication-failed runs are identified by `failure_stage`, not execution retry.
+
+#### Scenario: Operator repeats publication
+- **GIVEN** an operator viewing a run with validated published outputs
+- **WHEN** the operator invokes "repeat publication"
+- **THEN** the console calls the gateway republish endpoint, shows accepted/queued states, and refreshes run/artifact state until terminal per-publication outcomes are visible
+- **AND** when the run failed at publication, the task/run failure reason identifies the publication failure and the execution retry action is not offered as the recovery path
+
+#### Scenario: Publication recovery returns to active observation
+- **GIVEN** an operator viewing a run and task that failed at publication
+- **WHEN** an overwrite republish is accepted
+- **THEN** the page observes the same run return to `finalizing` and the task to `running` while publication is pending
+- **AND** subsequent polling observes either `complete`/`completed` or a return to the publication-failed state without a full page reload
+
+#### Scenario: Operator repeat-publishes selected runs
+- **GIVEN** an operator in station select mode with several complete, failed, and finalizing runs selected
+- **WHEN** the operator chooses **repeat publish selected**, confirms a policy, and submits
+- **THEN** the console invokes the existing per-run republish operation for each eligible selected run and reports accepted and failed outcomes independently without creating a new execution
+
+#### Scenario: Group policy is explicit and safe
+- **GIVEN** the group repeat-publish dialog
+- **WHEN** the operator chooses `skip`, or chooses force without overwrite and a reason
+- **THEN** no request is sent until the required acknowledgement or valid force fields are provided
+- **AND** the default policy is `verify`
+
+#### Scenario: Viewer cannot group repeat-publish
+- **GIVEN** a viewer session
+- **WHEN** the station activity table is rendered
+- **THEN** no selection controls or group repeat-publish action are exposed
+
+#### Scenario: Ineligible selection is not silently discarded
+- **GIVEN** a selection that includes a running run
+- **WHEN** the group repeat-publish dialog is opened
+- **THEN** eligible run count and per-run results make clear that the running run was not submitted
+
+#### Scenario: Partial failures remain visible
+- **GIVEN** a group request where some runs have no validated publications and others are queued
+- **WHEN** the per-run responses arrive
+- **THEN** successful runs show queued publication counts and rejected runs show their server error while the dialog remains open
+- **AND** accepted work is refreshed through normal polling
+
+#### Scenario: Overwrite requires explicit choice
+- **GIVEN** the repeat-publication dialog
+- **WHEN** the operator selects overwrite
+- **THEN** the request carries the explicit `on_existing: overwrite` policy and the dialog defaults to `verify`
+
+#### Scenario: Skip requires acknowledgement
+- **GIVEN** the repeat-publication dialog
+- **WHEN** the operator selects skip and confirms that an existing target will be preserved without byte verification
+- **THEN** the request carries `on_existing: skip` and later outcomes display `skipped_existing` distinctly from a verified publication
+
+#### Scenario: Force requires reason
+- **GIVEN** the repeat-publication dialog
+- **WHEN** the operator selects force overwrite without entering a reason
+- **THEN** the request is not sent and the operator is asked for a reason
+
+#### Scenario: Viewer cannot repeat publication
+- **GIVEN** a viewer session
+- **WHEN** the task detail page is rendered
+- **THEN** the repeat-publication action is not offered and the gateway endpoint rejects viewer invocation
+
+#### Scenario: Gateway relays stable identity and audits
+- **GIVEN** an operator repeat-publication request addressed by `task_id` and `retry_index`
+- **WHEN** the gateway handles it
+- **THEN** it resolves the upstream run, relays the operation, and writes an audit record containing the outcome

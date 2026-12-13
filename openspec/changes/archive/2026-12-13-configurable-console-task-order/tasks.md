@@ -22,7 +22,7 @@
 
 ## 5. Regression
 
-- [ ] 5.1 Run focused and full verification: `go test ./internal/stations ./internal/httpapi ./internal/console -count=1`, `go test ./... -count=1`, `openspec validate configurable-console-task-order --strict`, and `git diff --check`; verify all exit zero and that all modified scenarios have a corresponding test. (all modified console and API requirements)
+- [x] 5.1 Run focused and full verification: `go test ./internal/stations ./internal/httpapi ./internal/console -count=1`, `go test ./... -count=1`, `openspec validate configurable-console-task-order --strict`, and `git diff --check`; verify all exit zero and that all modified scenarios have a corresponding test. (all modified console and API requirements)
 
 ## Workflow follow-up
 

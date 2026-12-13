@@ -203,7 +203,7 @@ Before overwriting an existing publication target, the backend SHALL determine w
 ### Requirement: Publication idempotency and metadata
 
 Publication MUST be idempotent: retrying finalization MUST NOT create duplicate logical archive entries.
-The backend MUST record publication metadata including source artifact, target rolling archive, target path, publication mode, object kind, size when available, checksum metadata when available under the integrity policy, timestamp, attempt count, last-attempt timestamp, failure stage/reason, and verification outcome. `skipped_existing` MUST be represented distinctly from verified/mismatch/unverified outcomes while the publication remains successful for finalization.
+The backend MUST record publication metadata for each attempt: source artifact, target archive/path, mode, object kind, available size/checksum metadata, timestamps, attempt count, failure stage/reason, and verification outcome. `skipped_existing` MUST remain distinct from verified/mismatch/unverified outcomes and count as successful for finalization.
 
 #### Scenario: Idempotent republication
 - **GIVEN** a run finalized twice due to retry after partial failure

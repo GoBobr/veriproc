@@ -28,6 +28,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 The database SHALL be authoritative for tasks, task status summaries, task history entries, provenance links, station revisions, runs, jobs, resolved input manifests and entries, artifact metadata, rolling-archive publication metadata, split groups and membership, processing fingerprints, deduplication records, and idempotency records. The shared filesystem SHALL remain authoritative for artifact bytes and directory trees; the database MUST store metadata sufficient to locate, identify, validate, and audit those filesystem objects, and MUST remain the system of record for API queries and recovery decisions.
 
 - Filesystem state, scheduler state, and station-generated descriptors may inform reconciliation but MUST NOT replace committed control-plane records.
+
 ### Requirement: Single Canonical Identity Model
 
 Each persisted domain concept SHALL have exactly one canonical identity model. Task identity SHALL be the single key `task_id`; job, artifact, split-group, station-revision, and processing-fingerprint identifiers SHALL remain distinct from task identity and from each other.
@@ -37,6 +38,7 @@ Each persisted domain concept SHALL have exactly one canonical identity model. T
 - **GIVEN** persisted tasks, jobs, artifacts, split groups, and station revisions
 - **WHEN** identifiers are compared across record classes
 - **THEN** no identifier from one record class is used to reference a record of another class
+
 ### Requirement: Run Composite Canonical Key
 
 The canonical run key SHALL be the composite `(task_id, retry_index)`. `retry_index` is scoped to its parent task and MUST NOT be used alone as a foreign key, provenance reference, API identity, deduplication reference, or machine-queryable run reference. Readable context MUST be stored in first-class fields, not encoded into identifiers; the display form such as `scen2-20250703T111239000-a7sf7f/r5` is a rendering that MUST NOT become a second persisted identity.
@@ -52,6 +54,7 @@ The canonical run key SHALL be the composite `(task_id, retry_index)`. `retry_in
 - **GIVEN** the display form of a run is rendered in an API response
 - **WHEN** the run is queried again
 - **THEN** the run is identified by `(task_id, retry_index)` (or the implementation's internal key mapping one-to-one to it), not by parsing the display string
+
 ### Requirement: Internal Run Key Constraint
 
 An implementation MAY use an internal unique run key for physical database design. If present, it MUST be constrained so each internal key maps to exactly one `(task_id, retry_index)` and each `(task_id, retry_index)` maps to at most one active run record; it MUST NOT replace the composite key in normative relational semantics.
@@ -71,6 +74,7 @@ An implementation MAY use an internal unique run key for physical database desig
 **Additional normative rules for this requirement:**
 
 *Implementation status:* the implemented schema uses a surrogate `run_id` as the physical primary key of `runs`, with unique constraints on `(task_id, retry_index)` and `working_root`, and related tables reference runs by `run_id`; the composite key is preserved in API projections via the `run_ref` display form. The surrogate key is currently also the primary REST API resource identifier for runs (Known Issue).
+
 ### Requirement: Routing-Content and Task Immutability
 
 Task destination station, processing window, force flag, parent references, split-group association, client metadata, and routing content MUST be immutable after task creation. Backend-maintained summary state, latest/canonical run references, failure-summary projection, and completion timestamp MAY be updated by the backend. The durable reason for a failed or cancelled attempt MUST be stored on the corresponding run record.
@@ -86,6 +90,7 @@ Task destination station, processing window, force flag, parent references, spli
 - **GIVEN** a task whose latest run failed
 - **WHEN** an operator queries the failure reason
 - **THEN** it is read from the failing run record, not only from the task summary projection
+
 ### Requirement: Task Creation and Downstream Coupling
 
 A task MUST be committed before any run is created for it. Downstream task creation MUST be transactionally coupled with provenance or relationship creation and any split-group membership records required for that child. Deterministic downstream task identifiers or downstream-creation keys MUST be unique.
@@ -101,6 +106,7 @@ A task MUST be committed before any run is created for it. Downstream task creat
 - **GIVEN** a canonical run finalizing with a routing rule that creates a downstream task
 - **WHEN** the downstream effect is committed
 - **THEN** the child task, its provenance link, and any split-group membership row are committed together or the whole effect is rolled back
+
 ### Requirement: Join-Mode Downstream Identity
 
 Join-mode downstream creation MUST derive the child task identity from the join declaration identity (`join_id`), target station, and target processing window, so independent upstream runs coalesce onto the same task. Each contributing run MUST create an idempotent provenance link to the shared task. Committing a new join contribution to a task in `waiting_inputs` MUST wake it for preparation without changing completed or already-running tasks.
@@ -116,6 +122,7 @@ Join-mode downstream creation MUST derive the child task identity from the join 
 - **GIVEN** a join-mode child task in `waiting_inputs`
 - **WHEN** a new contributing run commits its contribution
 - **THEN** the child task becomes eligible for preparation and already-completed or running tasks are unchanged
+
 ### Requirement: Deterministic Downstream-Creation Key
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -135,6 +142,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 **Additional normative rules for this requirement:**
 
 Downstream task creation from a producing run MUST be protected by a unique downstream-creation key derived from the producing run, validated descriptor or station default routing rule, target station, target window, split-group membership key where applicable, and downstream declaration identity. Retrying finalization MUST NOT create duplicate downstream tasks. Only the canonical completed run MAY emit default downstream effects unless a persisted explicit policy authorizes non-canonical downstream creation.
+
 ### Requirement: Task Summary State Consistency
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -154,6 +162,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 **Additional normative rules for this requirement:**
 
 Task state MUST summarize the routing request (accepted, active, completed canonically, failed, cancelled, waiting for retry, or superseded by policy) and MUST be maintained consistently with run and deduplication records, even when denormalized. Readable task history entries MUST be immutable after insertion and history extension for a downstream task MUST occur in the same transaction as downstream task creation or be recoverable without duplicate entries; history entries MUST NOT be the only persisted provenance mechanism.
+
 ### Requirement: Provenance Link Persistence
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -173,6 +182,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 **Additional normative rules for this requirement:**
 
 Provenance links MUST be machine-queryable, immutable after creation, and recorded at most once for the same source, target, and relationship type unless an explicit version or role distinguishes the records. Referential integrity MUST be enforced natively or through transactional application-level validation; links for downstream task creation, artifact recording, split-group membership, and aggregation MUST be created in the same transaction as the corresponding domain record or through idempotent reconciliation that cannot produce duplicates.
+
 ### Requirement: Station Revision Immutability
 
 Station revision identity, station identifier, `station_name`, content hash, schema version, and validated configuration content MUST be immutable. Each active `station_id` and each active `station_name` MUST be unique within the deployment scope, and `(station_id, content_hash)` SHOULD be unique. A run MUST reference a validated station revision before preparation can proceed, and a revision referenced by a run MUST remain queryable for that run's retention period.
@@ -192,6 +202,7 @@ Station revision identity, station identifier, `station_name`, content hash, sch
 **Additional normative rules for this requirement:**
 
 *Implementation status:* the implemented `station_revisions` table has no `validation_status` column and lacks the `station_name`, `content_hash`, and `effective_at` indexes as well as deployment-wide uniqueness of active `station_id`/`station_name` beyond `(station_id, content_hash)` (Known Issue).
+
 ### Requirement: Configuration Freezing on Runs
 
 Every run MUST reference the exact station revision used to prepare it, and MUST reference the effective instance configuration identity and generation-hook identities when those affect execution context, audit, station context resolution, input resolution, joborder generation, execution arguments, or processing fingerprint computation.
@@ -205,6 +216,7 @@ Every run MUST reference the exact station revision used to prepare it, and MUST
 **Additional normative rules for this requirement:**
 
 *Implementation status:* `instance_configuration_revisions` and `generation_hook_identities`, and their run references, are not implemented in the current baseline; effective instance configuration is loaded at startup and generator identities are recorded as opaque strings in run metadata. These are retained as the target model and tracked as Known Issues.
+
 ### Requirement: Run Field Immutability
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -224,6 +236,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 **Additional normative rules for this requirement:**
 
 Task identifier, retry index, station revision, working-root path after assignment, generator identities after assignment, and processing fingerprint after computation MUST be immutable on a run. State, active job reference, finalization summary, failure reason, canonical classification until terminal finalization, and timestamps MAY change according to the documented lifecycle. `working_root_path` MUST be unique once assigned and MUST be treated as an opaque stored path, with no identity, station, task, retry, or provenance semantics derived by parsing path components or assuming a fixed depth.
+
 ### Requirement: Run Lifecycle State Vocabulary
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -244,6 +257,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 
 *Implementation status:* the implemented vocabulary is exactly the nine states above; there are no `dispatching` or `orphaned` states, and lifecycle is enforced conditionally in SQL (`runs_lifecycle`).
 Run state MUST preserve the internal lifecycle needed for recovery, at minimum distinguishing `pending`, `preparing`, `ready`, `dispatched`, `running`, `finalizing`, `complete`, `failed`, and `cancelled` (or a documented equivalent with the same recovery behavior). Job state MUST store scheduler-facing status separately from run state; scheduler-native state MAY lag run state and MUST NOT be treated as sufficient for run completion without output validation and artifact persistence. Split-group closure, readiness, and grouped evaluation state MUST remain recoverable, even if a composite group state is stored for query efficiency.
+
 ### Requirement: Terminal-State Immutability and No Revival
 
 Terminal states MUST record terminal timestamps and SHOULD record terminal reasons or summaries. Terminal run states MUST NOT be changed except by explicit operator or API actions that create auditable promotion, supersession, or correction records. Retrying a task MUST create a new run, not mutate a terminal run back into a non-terminal state.
@@ -259,6 +273,7 @@ Terminal states MUST record terminal timestamps and SHOULD record terminal reaso
 - **GIVEN** a run in state `complete`
 - **WHEN** any non-operator process attempts to set it to `running`
 - **THEN** the transition is refused
+
 ### Requirement: Retry-Safe Run Creation
 
 Run creation for a task retry MUST be protected by the unique task-scoped key `(task_id, retry_index)` and by any equivalent retry-request key used for recovery safety. Repeated identical run-creation operations on recovery MUST return or resume the existing run, and a retry MUST never reuse a previous run's working root.
@@ -274,6 +289,7 @@ Run creation for a task retry MUST be protected by the unique task-scoped key `(
 - **GIVEN** a crash after run creation committed but before dispatch
 - **WHEN** the same run-creation operation is repeated
 - **THEN** the existing run is returned rather than a duplicate being created
+
 ### Requirement: Jobs Persistence and Scheduler-Id Timing
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -294,6 +310,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 
 *Implementation status:* the implemented `jobs` table enforces neither `UNIQUE(executor, scheduler_id)` nor `UNIQUE(run_id, submission_attempt)`; `scheduler_id` has a plain index and the at-most-one-active-job rule is not schema-enforced (Known Issue). There is also no submission-uncertainty marker or `orphaned` state: runs left in `ready` by a crash are resubmitted unconditionally on restart (submission-uncertainty Known Issue), while the reconciler covers stale observations only for `dispatched`/`running` runs with job records.
 A job record MUST persist job identifier, run reference, executor type, submission attempt number, submission timestamp, and the scheduler identifier once known or an explicit pending/unknown marker before it is known. Job identifier, run reference, executor type, and submission attempt number MUST be immutable; the scheduler identifier MUST be immutable once known. `(executor_type, scheduler_identifier)` MUST be unique when the scheduler identifier is known, `(run_task_id, run_retry_index, submission_attempt_number)` MUST be unique, and a run MUST have at most one active non-terminal job under the default policy. The backend MUST persist scheduler identity as soon as it is known, and if submission outcome is uncertain, MUST capture reconciliation status before any resubmission decision.
+
 ### Requirement: Manifest Freezing
 
 Each run MUST have at most one frozen resolved input manifest under the default preparation model; the manifest header (run reference, schema version, resolution policy, creation and freeze timestamps) MUST be immutable once frozen, with the export artifact reference addable afterwards only if it does not change manifest meaning. A run MUST NOT enter `ready` until its resolved input manifest is persisted and frozen.
@@ -313,6 +330,7 @@ Each run MUST have at most one frozen resolved input manifest under the default 
 **Additional normative rules for this requirement:**
 
 *Implementation status:* the implemented manifest header records run, folder sources, and selection results, but does not persist `schema_version`, creation timestamp, resolution-policy identity, or content hash; manifest exports exist as `artifacts` rows of logical type `manifest_export` but are not linked back to the header.
+
 ### Requirement: Manifest Entry Persistence
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -350,6 +368,7 @@ Manifest entries MUST record every declared station input, including missing opt
 - When input selection depends on the structured filename contract, entry persistence MUST preserve the effective `filename_pattern`, any `<FILE_TYPE>` substitution, the applied `window_match` policy, parsed filename components, logical interval grouping key, source folder priority, and winner comparison metadata sufficient to explain the selection without re-running discovery logic.
 
 *Implementation status:* implemented entries have no `declared_input_key` column (identity is `file_type`/`category`/`entry_id`), represent the outcome as a boolean `present` flag rather than `resolved`/`missing_optional` values, store one `path` column without a source-path vs working-root-input-path distinction, and lack `file_type`/`category` indexes.
+
 ### Requirement: Artifact Recording
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -382,15 +401,16 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 
 *Implementation status:* the implemented table has no `UNIQUE(producing_run_id, logical_type, path)` constraint (duplicates prevented by application logic only), lacks the `logical_type`/`object_kind`/`file_type`/`validation_status`/`checksum` indexes and storage-role and validation-timestamp columns, and the exactly-one-job-order rule is not schema-enforced (Known Issue).
 Artifact records MUST store logical type, filesystem path, object kind (supporting at least `regular_file` and `directory`), run association or external origin, and sufficient metadata to evaluate availability and validation status. Artifact identifier, producing run reference, logical type, filesystem path, and object kind MUST be immutable; validation/checksum metadata and publication summary MAY be updated during finalization only for the same filesystem-object identity under the effective integrity policy. `(producing_run_task_id, producing_run_retry_index, logical_artifact_type, path)` MUST be unique and finalization retries MUST be able to discover the existing record and continue. A run MUST have exactly one job-order artifact after job-order creation succeeds for `yaml`, `toml`, or `json` formats and no job-order artifact when the station declares `joborder.format: none`. A run MUST NOT reach `complete` until required output artifacts have been validated and their records persisted. Directory output artifacts MUST be recorded as one logical artifact rooted at the directory path, and baseline finalization MUST NOT require recursive child inspection or recursive checksum verification for directory artifacts. Artifact metadata MUST be retained at least as long as the producing run; if bytes are removed by retention policy, the record SHOULD remain with a retention or availability marker.
+
 ### Requirement: Publication Persistence
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
 
 #### Scenario: Publication is idempotent after crash
 
-- **GIVEN** a crash after the target bytes were created but before the publication record committed
+- **GIVEN** a persisted publication intent and a crash after the target bytes were created but before the publication was marked `published`
 - **WHEN** publication is retried
-- **THEN** the existing target is detected and one logical publication record results, not two
+- **THEN** the existing target is verified against the source and the same publication record reaches `published`, with no duplicate logical publication
 
 #### Scenario: Target path has no implicit station directories
 
@@ -406,8 +426,9 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 
 **Additional normative rules for this requirement:**
 
-*Implementation status:* the implemented table enforces `UNIQUE(artifact_id, archive_id, target_path)` and stores `target_path` relative to the archive root, but lacks the `archive_id`/`target_path` indexes and the `retry_count`/`retention_policy` columns; the asynchronous publication worker resolves pending records against a single configured archive base (single-archive-base Known Issue).
-Publication records MUST link exactly one source artifact to exactly one target rolling archive, and `target_path` MUST be interpreted relative to the selected archive root, by default resolving to the published filename at that root; additional directory segments MUST come only from an explicit persisted publication subpath or equivalent station policy, without implicit station-derived directory prefixes. `(source_artifact_id, rolling_archive_id, target_path)` MUST be unique. Publication MUST be idempotent: if bytes are created before the database commit, recovery MUST be able to detect the existing target and record or validate the publication without creating a duplicate logical publication. Source artifact, producing run, archive identifier, target path, object kind, and publication mode MUST be immutable once publication succeeds; publication state, failure reason, retry count, and timestamps MAY change while pending or being retried. Publication records required for downstream consumption MUST be committed before dependent downstream tasks are committed. Publication MUST NOT change the producing-run identity of the source artifact, and published bytes removal MUST NOT remove the source artifact record. Directory publication identifies one logical published directory root and may copy, move, or (under deployment policy) symlink the tree; recursive hardlinking or per-child checksum verification is not required.
+*Implementation status:* the implemented table enforces `UNIQUE(artifact_id, archive_id, target_path)` and stores `target_path` relative to the archive root, including publication mode, effective `on_existing` policy, publication state, attempt count, last-attempt timestamp, failure stage/reason, verification outcome, and previous-target metadata when replaced. Attempts record observed staging/target identity without computing checksums. Archive resolution is per assignment; the former single-archive-base limitation is removed.
+Publication records MUST link exactly one source artifact to exactly one target rolling archive, and `target_path` MUST be interpreted relative to the selected archive root, by default resolving to the published filename at that root; additional directory segments MUST come only from an explicit persisted publication subpath or equivalent station policy, without implicit station-derived directory prefixes. `(source_artifact_id, rolling_archive_id, target_path)` MUST be unique. Publication MUST be idempotent: publication intent MUST be durable before filesystem effects, and if bytes are created before the terminal database commit, recovery MUST verify the existing target and record or validate the publication without creating a duplicate logical publication. Source artifact, producing run, archive identifier, target path, object kind, and publication mode MUST be immutable once publication succeeds; publication state, effective policy, failure reason/stage, retry count, verification outcome, replacement metadata, observed filesystem identity, and timestamps MAY change while pending or being retried. Publication verification MUST NOT compute checksums or read file contents solely to compare target bytes. Publication records required for downstream consumption MUST be committed before dependent downstream tasks are committed. Publication MUST NOT change the producing-run identity of the source artifact, and published bytes removal MUST NOT remove the source artifact record. Directory publication identifies one logical published directory root and may copy, move, or (under deployment policy) symlink the tree; recursive hardlinking or per-child checksum verification is not required.
+
 ### Requirement: Split-Group and Membership Persistence
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -440,6 +461,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 
 *Implementation status:* the implemented `split_groups` table is a simplified coordination record carrying group id, expected member count, canonical/failed counters, and a single `state` column (default `open`), rather than the separate parent-window, evaluation-mode, closure/readiness/evaluation states, policy identities, failure reason, and timeout/partial-aggregation policies described above (Known Issue).
 The split-group record MUST persist parent task or parent run association, parent processing window, group evaluation mode, grouped evaluation target or stage, membership basis, closure state, readiness state, grouped evaluation state, readiness policy identity, and creation timestamp; group identifier, parent association, parent window, evaluation mode, evaluation target, membership basis, and aggregation target MUST be immutable after creation, and membership MAY change only until closure, which is irreversible unless an explicit audited operator correction policy exists. Membership records MUST persist child task identity, a deterministic child key or member sequence, membership state, readiness contribution state, contributing canonical run reference when available, selected contributing artifacts, duplicate-handling outcome, and exclusion state and reason when partial aggregation is allowed; `(group_id, child_key)` and `(group_id, child_task_id)` MUST be unique and a child task MUST belong to at most one active split group unless an explicit multi-group policy is persisted. Split-group creation MUST be transactionally coupled with child-task membership creation when membership is known at fan-out time; readiness transition to ready MUST be transactional with the evaluated membership snapshot, and aggregation task creation MUST be protected so that only one aggregation task exists per group under the default policy even if readiness evaluation is retried. A producing canonical run MUST NOT create duplicate split groups for the same declared group key. Readiness evaluation MUST be performed per `group_id` from persisted split-group records, MUST NOT infer aggregation membership from archive scanning, filename patterns, overlapping time ranges, station identity, product type, or routing-history text, and membership updates selecting a canonical child result MUST be consistent with the child task's canonical completed run. For aggregation-mode groups the aggregation task MUST reference exactly one split group, the aggregation run's manifest MUST record the contributing child task, producing run, and artifact identity for each selected input where known, and canonicality changes after aggregation task materialization MUST NOT alter the aggregation input set unless an explicit persisted re-aggregation policy is invoked.
+
 ### Requirement: Deduplication Ownership
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -460,6 +482,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 
 *Implementation status:* the implemented table omits the `canonical status` field, superseded timestamp, and fingerprint algorithm version; ownership history is delegated to the separate `canonicality_audit` table, a schema extra exceeding this specification.
 One processing fingerprint MUST have at most one current canonical owner; if a canonical owner already exists and the current run is not authorized to replace it, the current run MUST be recorded as non-canonical or failed according to policy and MUST NOT emit default downstream effects. Creating or updating a deduplication record MUST occur in the same transaction as canonical run classification and before default downstream effects are emitted, and finalization MUST guarantee transactionally that no two runs become current canonical owners for the same fingerprint. Ownership metadata MAY change only through explicit promotion, replacement, or supersession operations that preserve previous ownership history; supersession or promotion MUST record previous owner, new owner, timestamp, reason, and actor or operation source where available. A run MUST NOT own more than one canonical deduplication record unless an explicit multi-fingerprint policy is defined; deduplication records MUST NOT be deleted in a way that permits accidental duplicate canonical dispatch. If finalization cannot determine canonical ownership safely, the run MUST NOT be marked canonical and MUST remain in `finalizing`, fail with a diagnostic, or enter an equivalent-safe recovery state.
+
 ### Requirement: Idempotency Records
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -480,6 +503,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 
 *Implementation status:* the implemented table stores scope, key, request hash, task reference, timestamps, and expiry with `UNIQUE(scope, key)` and an expiry sweep, but omits the `operation_type` and result-status columns and the `request_hash`/`expires_at` indexes.
 Task submission MUST be protected by a unique `(scope, idempotency_key)` constraint including a canonical request hash: an exact retry MUST return the same logical task result, and a conflicting retry with the same key and different canonical request hash MUST fail transactionally without creating a second task. Scope, key, request fingerprint, and operation type MUST be immutable after first insert; result status and response summary MAY be updated on completion. Records MUST be retained for at least the documented retry window, and expired records MAY be removed only when removal cannot create ambiguity for supported client retries. If a client provides no idempotency key and the API permits it, the backend MAY create a new task per accepted request, documented by the API.
+
 ### Requirement: Fingerprint Prerequisite
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -499,6 +523,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 **Additional normative rules for this requirement:**
 
 Every prepared run MUST have exactly one processing fingerprint unless preparation fails before computation; the fingerprint MUST be computed during preparation after station revision resolution, station context resolution, input manifest resolution, relevant configuration and generator identities, joborder format and include content, and resolved execution arguments are frozen, and before the run is eligible for dispatch. The fingerprint value, algorithm version, and canonicalized inputs MUST be immutable after computation, MUST be indexed for deduplication lookup, and MUST be available before finalization performs canonicality or deduplication ownership decisions. If the fingerprint cannot be computed or persisted, the run MUST NOT be dispatched. Canonical dispatch and finalization deduplication decisions MUST use the stored fingerprint and MUST NOT assume ownership before the fingerprint is persisted.
+
 ### Requirement: Canonicality Classification Persistence
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -518,6 +543,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 **Additional normative rules for this requirement:**
 
 Canonical classification MUST be persisted on the run or an associated canonicality record, distinguishing canonical, non-canonical forced rerun, superseded canonical owner, or not applicable, and the API-visible classification MUST be derivable from persisted run and deduplication records. A run that completes and becomes the deduplication owner for its fingerprint is canonical; a forced rerun MUST be non-canonical by default even if it completes successfully; a non-canonical run MUST NOT own the canonical deduplication record unless explicitly promoted or used in an explicit replacement policy.
+
 ### Requirement: Cardinality and Referential Rules
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -537,6 +563,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 **Additional normative rules for this requirement:**
 
 The relational model MUST enforce or validate the following cardinalities: one task MAY have zero or more runs; one run MUST reference exactly one task, exactly one station revision, and own one distinct working root once preparation materializes filesystem state; one run MUST have zero or one active scheduler job at a time under the default policy; one job MUST reference exactly one run; one run MUST have at most one frozen manifest; one manifest MUST contain one entry per declared station input preserving multiplicity; one VeriProc-produced artifact MUST reference exactly one producing run; one publication MUST reference exactly one source artifact and one target rolling archive; one split group MUST reference one parent task or parent run and MAY have zero or more member child tasks, with a member child appearing at most once per group, at most one active group per child absent a multi-group policy, at most one aggregation task per group under default policy, and exactly one split group per aggregation task; one fingerprint MAY be associated with multiple runs but MUST have at most one current canonical deduplication owner; one canonical completed run MAY drive default downstream effects for its task and non-canonical runs MUST NOT unless an explicit policy permits. Referential integrity MUST prevent dangling references for required relationships; where a database cannot enforce a polymorphic relationship natively, the implementation MUST enforce it transactionally and expose diagnostics for invalid references.
+
 ### Requirement: Recoverability of Side-Effect Transitions
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -556,6 +583,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 **Additional normative rules for this requirement:**
 
 State transitions that cross external side effects MUST be persisted so that preparation, dispatch, finalization, downstream creation, artifact recording, rolling-archive publication, split-group readiness, and deduplication ownership are recoverable or safely classifiable after backend restart. Retained audit metadata MUST be sufficient to explain why a run was prepared, which station revision and instance configuration were used, which inputs were selected or missing, which outputs were validated, which downstream tasks were created, and which run owns canonical status for a fingerprint.
+
 ### Requirement: Normalization and Projections
 
 Implementations MAY add denormalized summary columns or projections for efficient API queries, but they MUST be derived from normalized records, MUST NOT be the only durable representation of required relationships, and MUST be rebuildable from normalized state or markable stale if inconsistent. Correctness requirements such as canonical ownership, split-group readiness, and downstream idempotency MUST rely on normalized transactional state, not projections.
@@ -571,6 +599,7 @@ Implementations MAY add denormalized summary columns or projections for efficien
 - **GIVEN** a stale split-group summary projection showing ready
 - **WHEN** readiness correctness matters
 - **THEN** the decision uses normalized membership records
+
 ### Requirement: Scheduler Submission-Uncertainty Persistence
 
 Scheduler submission MUST be persisted so the backend can distinguish, after restart: no submission attempted; submission attempted but acknowledgement uncertain; scheduler identifier known and persisted; scheduler reconciliation required; and scheduler job confirmed absent or found.
@@ -585,8 +614,8 @@ Scheduler submission MUST be persisted so the backend can distinguish, after res
 
 The backend MUST NOT blindly submit another job for the same run after uncertainty; it MUST first reconcile with scheduler-visible state when possible or enter an implementation-defined reconciliation path.
 
-
 *Implementation status (Known Issue):* not implemented — see the jobs requirement above; runs left in `ready` by a crash are resubmitted unconditionally on restart, which can duplicate a submission with uncertain outcome.
+
 ### Requirement: Retention and Deletion Constraints
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -606,6 +635,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 **Additional normative rules for this requirement:**
 
 Task, run, and job records are durable audit records and MUST NOT be physically deleted while referenced by runs, jobs, provenance links, artifacts, publications, split groups, or deduplication records; implementations MAY support archival or tombstoning if API queryability and referential integrity are preserved. Station revisions, configuration revisions, hook identities, manifests, entries, artifacts, publications, split groups, and memberships must be retained per the retention rules stated with their record types. Retention cleanup MAY remove artifact bytes only according to deployment policy and MUST NOT silently remove or corrupt the durable metadata required for audit, provenance, deduplication, or split-group aggregation history.
+
 ### Requirement: Schema Evolution and Migration Rules
 
 The rules in this requirement are normative and SHALL be satisfied by the implementation.
@@ -631,6 +661,7 @@ The rules in this requirement are normative and SHALL be satisfied by the implem
 **Additional normative rules for this requirement:**
 
 The relational schema MUST have an explicit schema version and migration policy. Migrations MUST NOT change the meaning of existing runs, MUST keep existing task identifiers and task-scoped run keys `(task_id, retry_index)` stable, MUST keep required audit and query fields queryable, MUST be deterministic and repeatable when transforming normalized records, MAY add nullable fields, optional records, or enum values only when older clients and recovery logic can handle their absence or unknown values, and MUST require explicit operator action plus an audit path or rollback backup for destructive changes. If a migration changes fingerprint computation, job-order schema interpretation, station revision interpretation, or API-visible lifecycle semantics, the affected contract MUST be versioned and existing runs MUST NOT be retroactively reinterpreted without an explicit migration rule.
+
 ### Requirement: Implementation Schema Extras
 
 The implemented database includes tables exceeding this specification: `station_controls`, `api_credentials`, `rate_limit_buckets`, `canonicality_audit`, and `join_arrival_count`.
@@ -641,3 +672,60 @@ These tables are implementation extras and MUST NOT weaken any requirement of th
 - **GIVEN** the implemented schema with its extra tables
 - **WHEN** any requirement of this specification is evaluated
 - **THEN** the extra tables neither replace nor relax the normative identity, immutability, uniqueness, or transactional rules
+
+### Requirement: Publication Attempt Claims
+
+The control plane SHALL atomically claim publication attempts so that at most one assignment executes a given publication at a time. A claim MUST transition the record to `publishing` and increment its attempt count; competing control-plane dispatchers MUST observe the claim and skip it. Failed publications SHALL remain retryable, and stale `publishing` claims SHALL be recoverable after restart without creating a new logical publication identity.
+
+#### Scenario: Competing dispatchers do not double publish
+- **GIVEN** a pending publication and two control-plane dispatchers attempting to claim it
+- **WHEN** both claims execute
+- **THEN** exactly one claim succeeds and only one assignment is handed to a publication worker
+
+#### Scenario: Failed publication retryable
+- **GIVEN** a publication in `failed` state with a recorded failure
+- **WHEN** an authorized retry claims it
+- **THEN** the same publication identity transitions through `publishing` and the attempt count increases
+
+#### Scenario: Stale claim recovered
+- **GIVEN** a publication left in `publishing` by a terminated worker
+- **WHEN** recovery runs
+- **THEN** the record becomes claimable again without a duplicate logical publication row
+
+### Requirement: Publication Execution Handoff
+
+The store-backed control plane SHALL be the only component that creates intents, claims attempts, records worker outcomes, and advances run finalization. Publication workers SHALL receive already-claimed assignments and return outcomes without store access. Persisted intents SHALL be the durable handoff across worker or daemon restart.
+
+#### Scenario: Worker result is recorded by control plane
+- **GIVEN** a worker that has completed an assignment
+- **WHEN** it returns the outcome and observed target identity
+- **THEN** the control plane records the attempt and publication state and no worker writes the database
+
+#### Scenario: Pending work survives worker restart
+- **GIVEN** persisted pending publications and an unavailable publication worker
+- **WHEN** the worker or daemon restarts
+- **THEN** the same publication identities remain claimable and no replacement publication rows are created
+
+#### Scenario: File movement holds no database transaction
+- **GIVEN** a large copy publication in progress
+- **WHEN** the worker reads the source and writes the staging target
+- **THEN** no database transaction remains open across those filesystem operations
+
+### Requirement: Run Publication Stage Persistence
+
+Run records SHALL persist `finalization_stage`, `failure_stage`, and failure reason. A terminal publication failure SHALL set the run and task to `failed`, retain the publication cursor, and survive restart without becoming active work. Only an audited same-run republish may reopen it when no required publication remains failed; final completion clears active failure data while preserving attempts.
+
+#### Scenario: Publication-failed run survives restart
+- **GIVEN** a run in `failed` with `failure_stage=publication` and `finalization_stage=publication`
+- **WHEN** the backend restarts
+- **THEN** the run and its stage/failure metadata remain failed and eligible for an explicit publication retry without being polled as active execution
+
+#### Scenario: Republish reopens publication-failed run
+- **GIVEN** a terminally publication-failed run with a failed publication
+- **WHEN** an authorized overwrite republish is accepted
+- **THEN** the same run becomes `finalizing` with its publication stage retained and no new run or scheduler job is created
+
+#### Scenario: Completion clears active failure marker
+- **GIVEN** a publication-failed run whose required publications subsequently all publish after an accepted same-run republish
+- **WHEN** finalization completes
+- **THEN** the run becomes `complete` and no active publication failure marker or failure reason remains

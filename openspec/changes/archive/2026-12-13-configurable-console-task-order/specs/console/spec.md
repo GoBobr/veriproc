@@ -90,11 +90,11 @@ ordering policy for non-empty task occupants.
 
 ### Requirement: Gateway Configuration
 
-The console gateway SHALL load a dedicated configuration file (`veriproc.console/v1` schema) defining
-HTTP bind address and TLS settings, console-local authentication sources, the list of managed instances
-with per-instance upstream base URL and credentials reference, per-instance shared-filesystem working-root
-base, dashboard defaults including task ordering, console SQLite database path and migration policy, and
-optional frontend bundle directory, session settings, and audit-retention settings.
+The console gateway SHALL load a dedicated `veriproc.console/v1` configuration file defining HTTP bind
+and TLS settings, console-local authentication, managed instances with upstream base URLs and credential
+references, per-instance shared-filesystem working-root bases, dashboard defaults including task ordering,
+the console SQLite path and migration policy, and optional frontend bundle, session, and audit-retention
+settings.
 
 #### Scenario: Secret handling
 
