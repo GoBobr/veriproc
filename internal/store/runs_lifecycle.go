@@ -225,13 +225,34 @@ func (r *RunRepo) MarkComplete(ctx context.Context, runID, canonicality string, 
 	res, err := r.q.ExecContext(ctx, `
 		UPDATE runs
 		SET state = 'complete', canonicality = ?, terminal_at = ?,
-		    finalization_stage = 'complete', failure_stage = NULL
+		    finalization_stage = 'complete', failure_stage = NULL,
+		    failure_reason = NULL
 		WHERE run_id = ? AND state = 'finalizing'`,
 		canonicality, at.UTC(), runID)
 	if err != nil {
 		return err
 	}
 	return mustAffect(res, runID, "MarkComplete")
+}
+
+// ReopenPublicationFailure transitions a recoverable publication failure back
+// to finalizing. It is deliberately narrower than a general failed-run
+// transition: execution/validation failures never satisfy the predicate.
+// finalization_stage/failure_stage remain as the recovery cursor and
+// diagnostic until completion clears them.
+func (r *RunRepo) ReopenPublicationFailure(ctx context.Context, runID string) error {
+	res, err := r.q.ExecContext(ctx, `
+		UPDATE runs
+		SET state = 'finalizing', terminal_at = NULL
+		WHERE run_id = ?
+		  AND state = 'failed'
+		  AND failure_stage = 'publication'
+		  AND finalization_stage = 'publication'`,
+		runID)
+	if err != nil {
+		return err
+	}
+	return mustAffect(res, runID, "ReopenPublicationFailure")
 }
 
 // SetCanonicality updates only the canonicality column on a complete run.
@@ -256,6 +277,25 @@ func (r *RunRepo) MarkFailed(ctx context.Context, runID, reason string, at time.
 		return err
 	}
 	return mustAffect(res, runID, "MarkFailed")
+}
+
+// MarkPublicationFailed transitions a run at the publication cursor to failed
+// and records the aggregate publication failure. It is idempotent for the
+// already-failed publication state and cannot overwrite complete/cancelled or
+// execution-failure terminal states.
+func (r *RunRepo) MarkPublicationFailed(ctx context.Context, runID, reason string, at time.Time) error {
+	res, err := r.q.ExecContext(ctx, `
+		UPDATE runs
+		SET state = 'failed', failure_reason = ?, terminal_at = ?
+		WHERE run_id = ?
+		  AND state IN ('finalizing', 'failed')
+		  AND failure_stage = 'publication'
+		  AND finalization_stage = 'publication'`,
+		reason, at.UTC(), runID)
+	if err != nil {
+		return err
+	}
+	return mustAffect(res, runID, "MarkPublicationFailed")
 }
 
 // MarkCancellationRequested stamps cancellation_requested_at on the run if it

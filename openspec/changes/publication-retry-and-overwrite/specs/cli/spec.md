@@ -41,6 +41,12 @@
 - **WHEN** `run republish` is invoked
 - **THEN** the server rejection is surfaced with an appropriate failure exit code
 
+#### Scenario: Publication-failed run reopens without execution retry
+- **GIVEN** a run and task in `failed` with `failure_stage=publication`
+- **WHEN** a valid `run republish` command is accepted
+- **THEN** the same run is rendered as `finalizing`/`publication` with queued publications and no new run or scheduler job is created
+- **AND** execution retry remains a separate command
+
 ### Requirement: Publication Outcome Log
 
 `veriproc logs <task_id>/r<retry_index>` SHALL expose `publication.log` alongside processor logs through the API, without direct working-root access. The log SHALL show each publication's output name, target directory, full target path, mode, result, and failure details where applicable. Output selection/formatting MUST NOT mutate the log.

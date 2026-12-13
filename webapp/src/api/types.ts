@@ -210,6 +210,8 @@ export interface StationRun {
   working_root?: string;
   failure_reason?: string;
   failure_summary?: string;
+  finalization_stage?: string;
+  failure_stage?: string;
   created_at: string;
   terminal_at?: string;
   executor_type?: string;

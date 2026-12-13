@@ -171,6 +171,11 @@ func (s *Service) Republish(ctx context.Context, runID string, req RepublishRequ
 		}
 	}
 
+	reopenCandidate := run.State == "failed" &&
+		run.FailureStage == "publication" &&
+		run.FinalizationStage == "publication"
+	reopened := false
+
 	at := s.clock().UTC()
 	out := &RepublishResult{Run: run, Publications: make([]RepublishedPublication, 0, len(toEnqueue))}
 	err = s.store.InTx(ctx, func(tx *store.Tx) error {
@@ -220,10 +225,50 @@ func (s *Service) Republish(ctx context.Context, runID string, req RepublishRequ
 				AttemptCount:  enqueued.AttemptCount,
 			})
 		}
+		if reopenCandidate {
+			pubs, err := tx.Publications().ListByRun(ctx, runID)
+			if err != nil {
+				return err
+			}
+			stillFailed := false
+			for _, p := range pubs {
+				if p.PublicationState == store.PublicationStateFailed {
+					stillFailed = true
+					break
+				}
+			}
+			if !stillFailed {
+				task, err := tx.Tasks().Get(ctx, run.TaskID)
+				if err != nil {
+					return err
+				}
+				// Do not revive an old run over a newer execution retry, or overwrite
+				// a task that independently reached a terminal completed/cancelled
+				// state. Accepted/waiting/running/failed nonterminal projections can
+				// all legitimately represent a run that reached publication.
+				if task.State != "completed" && task.State != "cancelled" &&
+					(!task.LatestRetryIndex.Valid || int(task.LatestRetryIndex.Int64) == run.RetryIndex) {
+					if err := tx.Runs().ReopenPublicationFailure(ctx, runID); err != nil {
+						return err
+					}
+					if err := tx.Tasks().SetState(ctx, run.TaskID, "running", ""); err != nil {
+						return err
+					}
+					reopened = true
+				}
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	if reopened {
+		updated, err := s.store.Runs().Get(ctx, runID)
+		if err != nil {
+			return nil, err
+		}
+		out.Run = updated
 	}
 	return out, nil
 }

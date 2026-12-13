@@ -221,9 +221,13 @@ Successful requests return **`202 Accepted`**:
 ```
 
 The accepted response does **not** claim completion; the worker performs the
-copy later. On success of a publication-blocked run, the control plane resumes
-finalization, creates downstream tasks exactly once, and clears the active
-failure marker. Republication of a `complete` run is side-effect bounded to its
+copy later. When the target run failed at publication, acceptance reopens that
+same run to `finalizing/publication` and its task to `running` if no other
+required publication remains failed; no new run, retry index, or job is created.
+On success the control plane resumes finalization, creates downstream tasks
+exactly once, and clears the active failure marker. Execution- or
+validation-failed runs and `complete` runs never change lifecycle state through
+republication. `complete`-run republication is side-effect bounded to its
 publication targets and never allocates a run/task/fingerprint/downstream
 record.
 

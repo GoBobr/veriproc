@@ -66,7 +66,8 @@ var (
 	// publication worker; it is not a failure.
 	ErrPublicationPending = errors.New("runs: publication pending")
 	// ErrPublicationBlocked means a required publication failed or conflicted.
-	// The run stays finalizing and keeps its validated artifacts.
+	// The run is terminally failed with failure_stage=publication and keeps its
+	// validated artifacts; audited same-run republication can reopen it.
 	ErrPublicationBlocked = errors.New("runs: publication blocked")
 	// ErrFinalizationInProgress means another finalizer owns the completion
 	// transaction; the caller can simply re-read the run.

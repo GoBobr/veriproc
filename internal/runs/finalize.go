@@ -123,7 +123,8 @@ func (s *Service) Finalize(ctx context.Context, runID string) (*store.RunRecord,
 	}
 
 	// Publication stage: only the async worker moves bytes. Pending work is
-	// an expected wait; terminal failure blocks the run in finalizing.
+	// an expected wait; terminal failure moves the run and task to failed so
+	// they are not presented as active work.
 	if run.FinalizationStage == "publication" {
 		pubs, err := s.store.Publications().ListByRun(ctx, runID)
 		if err != nil {
@@ -142,11 +143,23 @@ func (s *Service) Finalize(ctx context.Context, runID string) (*store.RunRecord,
 			return run, ErrPublicationPending
 		}
 		if failed {
-			if err := s.store.Runs().SetFailureStage(ctx, runID, "publication"); err != nil {
+			err := s.failPublicationRun(ctx, run)
+			switch {
+			case err == nil:
+				updated, getErr := s.store.Runs().Get(ctx, runID)
+				if getErr != nil {
+					return nil, getErr
+				}
+				return updated, ErrPublicationBlocked
+			case errors.Is(err, errPublicationPendingState):
+				return run, ErrPublicationPending
+			case errors.Is(err, errPublicationStateChanged):
+				// A concurrent republish/worker result changed the gate after the
+				// outer read. Re-run the idempotent stage machine.
+				return s.Finalize(ctx, runID)
+			default:
 				return nil, err
 			}
-			run.FailureStage = "publication"
-			return run, ErrPublicationBlocked
 		}
 		canonicality, advanced, err := s.startRouting(ctx, run)
 		if err != nil {
@@ -154,9 +167,17 @@ func (s *Service) Finalize(ctx context.Context, runID string) (*store.RunRecord,
 			case errors.Is(err, errPublicationPendingState):
 				return run, ErrPublicationPending
 			case errors.Is(err, errPublicationFailedState):
-				_ = s.store.Runs().SetFailureStage(ctx, runID, "publication")
-				run.FailureStage = "publication"
-				return run, ErrPublicationBlocked
+				err := s.failPublicationRun(ctx, run)
+				switch {
+				case err == nil:
+					return run, ErrPublicationBlocked
+				case errors.Is(err, errPublicationPendingState):
+					return run, ErrPublicationPending
+				case errors.Is(err, errPublicationStateChanged):
+					return s.Finalize(ctx, runID)
+				default:
+					return nil, err
+				}
 			default:
 				return nil, err
 			}
@@ -291,7 +312,82 @@ func (s *Service) Finalize(ctx context.Context, runID string) (*store.RunRecord,
 var (
 	errPublicationPendingState = errors.New("publication has pending work")
 	errPublicationFailedState  = errors.New("publication has failed work")
+	errPublicationStateChanged = errors.New("publication gate changed")
 )
+
+// failPublicationRun atomically converts a terminal required-publication
+// failure into a failed run/task. The caller must not hold a transaction.
+// A concurrent republish either commits first (so pending work is observed)
+// or observes this failed state and performs the narrowly guarded reopen.
+func (s *Service) failPublicationRun(ctx context.Context, run *store.RunRecord) error {
+	return s.store.InTx(ctx, func(tx *store.Tx) error {
+		pubs, err := tx.Publications().ListByRun(ctx, run.RunID)
+		if err != nil {
+			return err
+		}
+		pending, failed := false, false
+		for _, p := range pubs {
+			switch p.PublicationState {
+			case store.PublicationStatePending, store.PublicationStatePublishing:
+				pending = true
+			case store.PublicationStateFailed:
+				failed = true
+			}
+		}
+		if pending {
+			return errPublicationPendingState
+		}
+		if !failed {
+			return errPublicationStateChanged
+		}
+		reason := publicationFailureSummary(pubs)
+		if err := tx.Runs().SetFailureStage(ctx, run.RunID, "publication"); err != nil {
+			return err
+		}
+		if err := tx.Runs().MarkPublicationFailed(ctx, run.RunID, reason, s.clock().UTC()); err != nil {
+			return err
+		}
+		task, err := tx.Tasks().Get(ctx, run.TaskID)
+		if err != nil {
+			return err
+		}
+		if (!task.LatestRetryIndex.Valid || int(task.LatestRetryIndex.Int64) == run.RetryIndex) &&
+			task.State != "completed" && task.State != "cancelled" {
+			return tx.Tasks().SetState(ctx, run.TaskID, "failed", reason)
+		}
+		return nil
+	})
+}
+
+func publicationFailureSummary(pubs []*store.PublicationRecord) string {
+	failed := make([]*store.PublicationRecord, 0, len(pubs))
+	for _, p := range pubs {
+		if p.PublicationState == store.PublicationStateFailed {
+			failed = append(failed, p)
+		}
+	}
+	if len(failed) == 0 {
+		return "required output publication failed"
+	}
+	first := failed[0]
+	stage := strings.TrimSpace(first.FailureStage)
+	if stage == "" {
+		stage = "publication"
+	}
+	detail := strings.TrimSpace(first.FailureReason)
+	if detail == "" {
+		detail = "unknown publication failure"
+	}
+	target := strings.TrimSpace(first.TargetPath)
+	if target == "" {
+		target = first.PublicationID
+	}
+	summary := fmt.Sprintf("publication failed at %s for %s: %s", stage, target, detail)
+	if len(failed) > 1 {
+		summary += fmt.Sprintf(" (%d required publications failed)", len(failed))
+	}
+	return summary
+}
 
 // startRouting performs the idempotent publication → routing transition,
 // including the canonicality decision in the same transaction.

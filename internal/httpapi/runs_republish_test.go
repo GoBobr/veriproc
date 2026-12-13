@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -155,6 +156,46 @@ func TestAPI_Republish_AcceptedEnqueuesWithoutNewRunAndWorkerCompletes(t *testin
 	again, _ := a.st.Publications().ListByRun(ctx, runID)
 	if len(again) != 1 {
 		t.Fatalf("logical publications = %d, want 1", len(again))
+	}
+}
+
+func TestAPI_PublicationFailureIsTerminalForRunAndTask(t *testing.T) {
+	a := newRunAPI(t)
+	taskID := a.submitOne(t)
+	ctx := context.Background()
+	run, err := a.runs.PrepareRun(ctx, taskID)
+	if err != nil {
+		t.Fatalf("prepare run: %v", err)
+	}
+	reason := "publication failed at verify for XTC: existing target cannot be verified"
+	if err := a.st.Runs().SetFinalizationStage(ctx, run.RunID, "publication"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.st.Runs().SetFailureStage(ctx, run.RunID, "publication"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.st.Runs().MarkFailed(ctx, run.RunID, reason, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.st.Tasks().SetState(ctx, taskID, "failed", reason); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, body := getJSONMap(t, a.srv, "/api/v1/runs/"+run.RunID)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("run status = %d body=%v", resp.StatusCode, body)
+	}
+	if body["state"] != "failed" || body["internal_state"] != "failed" ||
+		body["finalization_stage"] != "publication" || body["failure_stage"] != "publication" ||
+		body["failure_reason"] != reason {
+		t.Fatalf("run body = %v", body)
+	}
+	resp, taskBody := getJSONMap(t, a.srv, "/api/v1/tasks/"+taskID)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("task status = %d body=%v", resp.StatusCode, taskBody)
+	}
+	if taskBody["state"] != "failed" || taskBody["failure_summary"] != reason {
+		t.Fatalf("task body = %v", taskBody)
 	}
 }
 

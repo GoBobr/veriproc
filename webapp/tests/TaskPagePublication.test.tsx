@@ -127,7 +127,45 @@ beforeEach(() => {
   vi.restoreAllMocks();
 });
 
+function mockPublicationFailedAPI() {
+  const reason = "publication failed at verify for XTC: existing target cannot be verified";
+  globalThis.fetch = ((input: RequestInfo) => {
+    const url = String(input);
+    let body: unknown = {};
+    if (url.endsWith("/api/console/instances")) {
+      body = { items: [], ui: { refresh_interval_ms: 5000 } };
+    } else if (url.endsWith("/tasks/t-1") && !url.includes("/runs")) {
+      body = { task_id: "t-1", station_id: "s1", state: "failed", failure_summary: reason };
+    } else if (url.endsWith("/tasks/t-1/runs")) {
+      body = {
+        items: [{
+          run_id: "r-1",
+          task_id: "t-1",
+          retry_index: 0,
+          state: "failed",
+          failure_stage: "publication",
+          finalization_stage: "publication",
+          failure_reason: reason,
+          created_at: "2026-10-22T10:00:00Z",
+        }],
+      };
+    } else if (url.endsWith("/runs/0/artifacts")) {
+      body = { items: [] };
+    }
+    return Promise.resolve(response(body));
+  }) as typeof fetch;
+}
+
 describe("TaskPage repeat publication", () => {
+  it("does not offer execution retry for a publication-failed run", async () => {
+    mockPublicationFailedAPI();
+    renderPage("operator");
+    await screen.findByText("t-1");
+    await screen.findByText(/publication failed at verify/);
+    expect(screen.queryByText("restart")).not.toBeInTheDocument();
+    expect(document.querySelector(".run-failure-reason")?.textContent).toContain("failed");
+  });
+
   it("is operator-only and derived from output publications", async () => {
     mockAPI({ canPublish: true });
     renderPage("operator");

@@ -141,8 +141,15 @@ func (s *Service) prepareAssignment(ctx context.Context, p *store.PublicationRec
 	}, true, nil
 }
 
-// recordedTargetFor returns the latest observed target/staging identity for
-// this logical publication, enabling crash recovery and idempotent retries.
+// recordedTargetFor returns the latest authoritative postcondition identity
+// for this logical publication, enabling crash recovery and idempotent retries.
+//
+// A failed verify/conflict result also records the observed target identity,
+// but that identity is evidence of a FOREIGN object, not of our publication.
+// It must never become a future verification baseline. Only successful
+// attempts authorize target/staging identity directly. A failed recovery
+// attempt may contribute its pre-rename staging identity so a crash after the
+// rename can be recognized on the next attempt.
 func (s *Service) recordedTargetFor(ctx context.Context, publicationID string) string {
 	attempts, err := s.store.Publications().ListAttempts(ctx, publicationID)
 	if err != nil {
@@ -152,10 +159,17 @@ func (s *Service) recordedTargetFor(ctx context.Context, publicationID string) s
 		if a.State == store.AttemptStateInProgress {
 			continue
 		}
-		if a.TargetIdentity != "" {
-			return a.TargetIdentity
+		if a.State == store.AttemptStateSucceeded {
+			if a.TargetIdentity != "" {
+				return a.TargetIdentity
+			}
+			if a.StagingIdentity != "" {
+				return a.StagingIdentity
+			}
+			continue
 		}
-		if a.StagingIdentity != "" {
+		if a.State == store.AttemptStateFailed &&
+			a.FailureStage == "recovery" && a.StagingIdentity != "" {
 			return a.StagingIdentity
 		}
 	}

@@ -221,6 +221,10 @@ idempotent for the same logical publication.
 
 The endpoint returns `202` even when current state is still `pending`; use
 `run get` or artifact/publication summaries to observe the eventual result.
+For a run/task that failed at publication, an accepted request reopens the
+same run to `finalizing/publication` and the task to `running` when no other
+required publication remains failed. It does not create a new run or scheduler
+job; execution retry remains a separate operation.
 
 ## 8.9 `group`
 

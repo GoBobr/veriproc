@@ -137,6 +137,15 @@ func publicationLogLines(t *testing.T, run *store.RunRecord) []string {
 	return strings.Split(body, "\n")
 }
 
+func mustPublicationID(t *testing.T, ctx context.Context, f *fixture, runID string) string {
+	t.Helper()
+	pubs, err := f.st.Publications().ListByRun(ctx, runID)
+	if err != nil || len(pubs) != 1 {
+		t.Fatalf("publications = %d, err=%v", len(pubs), err)
+	}
+	return pubs[0].PublicationID
+}
+
 func TestPublication_FinalizePersistsIntentWithoutCopyAndWorkerCompletes(t *testing.T) {
 	ctx := context.Background()
 	f, _ := publicationFixture(t, store.OnExistingVerify)
@@ -381,9 +390,16 @@ func TestPublication_VerifyConflictAndOverwriteResumeFinalizationOnce(t *testing
 		t.Errorf("verification outcome = %q, want mismatch", pubs[0].VerificationOutcome)
 	}
 	blocked, _ := f.st.Runs().Get(ctx, second.RunID)
-	if blocked.State != "finalizing" || blocked.FinalizationStage != "publication" || blocked.FailureStage != "publication" {
+	if blocked.State != "failed" || blocked.FinalizationStage != "publication" || blocked.FailureStage != "publication" {
 		t.Fatalf("blocked run = state %q stage %q failure_stage %q reason=%q",
 			blocked.State, blocked.FinalizationStage, blocked.FailureStage, blocked.FailureReason)
+	}
+	if !strings.Contains(blocked.FailureReason, "verify") || !strings.Contains(blocked.FailureReason, "existing target") {
+		t.Errorf("run failure reason = %q, want publication verification detail", blocked.FailureReason)
+	}
+	blockedTask, _ := f.st.Tasks().Get(ctx, second.TaskID)
+	if blockedTask.State != "failed" || !strings.Contains(blockedTask.FailureSummary, "publication failed") {
+		t.Fatalf("blocked task = state %q failure_summary %q", blockedTask.State, blockedTask.FailureSummary)
 	}
 	failedLines := publicationLogLines(t, second)
 	if len(failedLines) != 1 {
@@ -418,6 +434,13 @@ func TestPublication_VerifyConflictAndOverwriteResumeFinalizationOnce(t *testing
 	if len(out.Publications) != 1 || out.Publications[0].State != store.PublicationStatePending {
 		t.Fatalf("accepted = %#v", out.Publications)
 	}
+	if out.Run == nil || out.Run.State != "finalizing" || out.Run.FinalizationStage != "publication" {
+		t.Fatalf("republished run = %#v, want same run reopened to finalizing/publication", out.Run)
+	}
+	reopenedTask, _ := f.st.Tasks().Get(ctx, second.TaskID)
+	if reopenedTask.State != "running" {
+		t.Fatalf("task after republish enqueue = %q, want running", reopenedTask.State)
+	}
 	if body, _ := os.ReadFile(target); string(body) != "first-long" {
 		t.Fatalf("enqueue performed file movement: %q", body)
 	}
@@ -428,8 +451,12 @@ func TestPublication_VerifyConflictAndOverwriteResumeFinalizationOnce(t *testing
 		t.Fatalf("overwrite did not replace target: %q", body)
 	}
 	done, _ := f.st.Runs().Get(ctx, second.RunID)
-	if done.State != "complete" || done.FinalizationStage != "complete" || done.FailureStage != "" {
-		t.Fatalf("repaired run = state %q stage %q failure %q", done.State, done.FinalizationStage, done.FailureStage)
+	if done.State != "complete" || done.FinalizationStage != "complete" || done.FailureStage != "" || done.FailureReason != "" {
+		t.Fatalf("repaired run = state %q stage %q failure %q reason %q", done.State, done.FinalizationStage, done.FailureStage, done.FailureReason)
+	}
+	doneTask, _ := f.st.Tasks().Get(ctx, second.TaskID)
+	if doneTask.State != "completed" || doneTask.FailureSummary != "" {
+		t.Fatalf("repaired task = state %q failure_summary %q", doneTask.State, doneTask.FailureSummary)
 	}
 	retryLines := publicationLogLines(t, second)
 	if len(retryLines) != 2 {
@@ -515,6 +542,113 @@ func TestPublication_SameSizeUnverifiedAndSkipPreservesTarget(t *testing.T) {
 		if !strings.Contains(last, want) {
 			t.Errorf("skip publication log line missing %q: %s", want, last)
 		}
+	}
+}
+
+func TestPublication_FailedPublicationIsTerminalAndReopensSameRun(t *testing.T) {
+	ctx := context.Background()
+	f, _ := publicationFixture(t, store.OnExistingVerify)
+	_ = prepareFinalizingPublication(t, ctx, f, "first")
+	pub := newTestPublisher(f.runs, map[string]string{"hot": f.archiveDir})
+	if _, err := pub.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	second := prepareFinalizingPublication(t, ctx, f, "other")
+	if _, err := pub.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failed, _ := f.st.Runs().Get(ctx, second.RunID)
+	if failed.State != "failed" || failed.FinalizationStage != "publication" || failed.FailureStage != "publication" {
+		t.Fatalf("failed run = state %q stage %q failure_stage %q", failed.State, failed.FinalizationStage, failed.FailureStage)
+	}
+	if !strings.Contains(failed.FailureReason, "existing target") {
+		t.Fatalf("failure reason = %q", failed.FailureReason)
+	}
+	failedTask, _ := f.st.Tasks().Get(ctx, second.TaskID)
+	if failedTask.State != "failed" || failedTask.FailureSummary != failed.FailureReason {
+		t.Fatalf("failed task = state %q summary %q, run reason %q", failedTask.State, failedTask.FailureSummary, failed.FailureReason)
+	}
+	// The failed publication is not active work: ordinary dispatcher passes
+	// must not retry it or move the run/task out of the terminal failure.
+	for i := 0; i < 3; i++ {
+		if _, err := f.dispatch.Tick(ctx); err != nil {
+			t.Fatalf("dispatcher tick: %v", err)
+		}
+	}
+	afterTicks, _ := f.st.Runs().Get(ctx, second.RunID)
+	if afterTicks.State != "failed" {
+		t.Fatalf("dispatcher revived publication-failed run: %q", afterTicks.State)
+	}
+	attemptsBefore, _ := f.st.Publications().ListAttempts(ctx, mustPublicationID(t, ctx, f, second.RunID))
+	if len(attemptsBefore) != 1 {
+		t.Fatalf("dispatcher repeated failed publication: attempts = %d", len(attemptsBefore))
+	}
+	beforeRuns, _ := f.st.Runs().List(ctx, store.RunListFilter{TaskID: second.TaskID})
+	beforeJobs, _ := f.st.Jobs().ListByRun(ctx, second.RunID)
+
+	// A plain verify retry is accepted, reopens the same run, and fails again.
+	out, err := f.runs.Republish(ctx, second.RunID, runs.RepublishRequest{
+		Actor: "test-operator", Reason: "retry verification",
+	})
+	if err != nil {
+		t.Fatalf("republish: %v", err)
+	}
+	if out.Run == nil || out.Run.RunID != second.RunID || out.Run.State != "finalizing" {
+		t.Fatalf("reopened run = %#v", out.Run)
+	}
+	reopenedTask, _ := f.st.Tasks().Get(ctx, second.TaskID)
+	if reopenedTask.State != "running" {
+		t.Fatalf("task after accepted republish = %q, want running", reopenedTask.State)
+	}
+	if _, err := pub.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failedAgain, _ := f.st.Runs().Get(ctx, second.RunID)
+	if failedAgain.State != "failed" || failedAgain.FailureStage != "publication" || failedAgain.FailureReason == "" {
+		t.Fatalf("second failure = state %q failure_stage %q reason %q", failedAgain.State, failedAgain.FailureStage, failedAgain.FailureReason)
+	}
+	failedAgainTask, _ := f.st.Tasks().Get(ctx, second.TaskID)
+	if failedAgainTask.State != "failed" {
+		t.Fatalf("task after repeated failure = %q", failedAgainTask.State)
+	}
+	afterRuns, _ := f.st.Runs().List(ctx, store.RunListFilter{TaskID: second.TaskID})
+	afterJobs, _ := f.st.Jobs().ListByRun(ctx, second.RunID)
+	if len(afterRuns.Items) != len(beforeRuns.Items) || len(afterJobs) != len(beforeJobs) {
+		t.Fatalf("republish allocated execution work: runs %d/%d jobs %d/%d",
+			len(beforeRuns.Items), len(afterRuns.Items), len(beforeJobs), len(afterJobs))
+	}
+}
+
+func TestPublication_RepublishDoesNotReopenExecutionFailure(t *testing.T) {
+	ctx := context.Background()
+	f, _ := publicationFixture(t, store.OnExistingVerify)
+	run := prepareFinalizingPublication(t, ctx, f, "payload")
+	now := time.Now().UTC()
+	if err := f.st.Runs().SetFailureStage(ctx, run.RunID, "execution"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.Runs().MarkFailed(ctx, run.RunID, "executor exploded", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.Tasks().SetState(ctx, run.TaskID, "failed", "executor exploded"); err != nil {
+		t.Fatal(err)
+	}
+	pubs, _ := f.st.Publications().ListByRun(ctx, run.RunID)
+	out, err := f.runs.Republish(ctx, run.RunID, runs.RepublishRequest{
+		PublicationIDs: []string{pubs[0].PublicationID},
+		OnExisting:     store.OnExistingOverwrite,
+		Actor:          "test-operator",
+	})
+	if err != nil {
+		t.Fatalf("archive-only republish should enqueue: %v", err)
+	}
+	if out.Run == nil || out.Run.State != "failed" || out.Run.FailureStage != "execution" || out.Run.FailureReason != "executor exploded" {
+		t.Fatalf("execution failure was revived: %#v", out.Run)
+	}
+	task, _ := f.st.Tasks().Get(ctx, run.TaskID)
+	if task.State != "failed" || task.FailureSummary != "executor exploded" {
+		t.Fatalf("execution-failed task changed: state %q summary %q", task.State, task.FailureSummary)
 	}
 }
 

@@ -73,9 +73,11 @@ writing one file.
   modules are a spec-level extension point rather than a turnkey feature in this version.
 - **Asynchronous publication with a completion gate.** Publication byte-copying runs in a
   separate bounded worker, so a slow archive cannot block dispatch or API calls. Required
-  publications must reach a terminal state before the run can become `complete`; a run
-  observably remains `finalizing` with `finalization_stage=publication` while copies are
-  pending. Verification is metadata-only and does not checksum or reread large outputs.
+  publications must reach a successful terminal state before the run can become `complete`;
+  a run remains `finalizing` with `finalization_stage=publication` while copies are pending.
+  A terminal publication failure moves the run and task to `failed` with
+  `failure_stage=publication`; an explicit same-run republish reopens that recovery path.
+  Verification is metadata-only and does not checksum or reread large outputs.
 
 ## 13.4 Operational gotchas
 

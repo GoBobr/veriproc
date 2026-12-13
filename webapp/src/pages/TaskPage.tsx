@@ -41,7 +41,6 @@ export function TaskPage({ instanceID, taskID, initialRetry }: Props) {
   const [workingRoot, setWorkingRoot] = useState<string | null>(null);
   const taskState = String(taskQ.data?.state ?? "");
   const isOperator = session?.role === "operator";
-  const canRetry = isOperator && (taskState === "failed" || taskState === "cancelled");
 
   // Stop polling once we observe a terminal state.
   useEffect(() => {
@@ -53,6 +52,13 @@ export function TaskPage({ instanceID, taskID, initialRetry }: Props) {
     ? runs.find((r) => Number(r.retry_index ?? 0) === retryIndex)
     : null;
   const selectedRunState = String(selectedRun?.state ?? "");
+  const selectedRunFailureStage = String(selectedRun?.failure_stage ?? "");
+  const publicationFailed = selectedRunFailureStage === "publication";
+  // Execution retry cannot recover a publication failure and would violate
+  // the same-run recovery contract. Use repeat publication instead.
+  const canRetry =
+    isOperator && !publicationFailed &&
+    (taskState === "failed" || taskState === "cancelled");
   const executionNode = String(selectedRun?.execution_node ?? "");
   const elapsedTime = String(selectedRun?.elapsed_time ?? "");
   const selectedRunFailure = String(selectedRun?.failure_summary ?? selectedRun?.failure_reason ?? "");

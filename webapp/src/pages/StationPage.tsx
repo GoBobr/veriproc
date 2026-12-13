@@ -3,6 +3,7 @@ import { useAuth } from "../state/auth";
 import { useFetch, usePoll } from "../state/poll";
 import { taskHref } from "../state/router";
 import { StationConfigDialog } from "../components/StationConfigDialog";
+import { BulkPublicationDialog } from "../components/BulkPublicationDialog";
 import { DeleteDialog, type DeleteTarget } from "../components/DeleteDialog";
 import type { StationRun, StationRunsResponse, TaskOnlyActivity } from "../api/types";
 
@@ -212,6 +213,7 @@ export function StationPage({ instanceID, stationID }: Props) {
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [deleteTargets, setDeleteTargets] = useState<DeleteTarget[] | null>(null);
+  const [bulkRepublishOpen, setBulkRepublishOpen] = useState(false);
 
   // Sync page size once UI config is loaded.
   useEffect(() => {
@@ -320,6 +322,13 @@ export function StationPage({ instanceID, stationID }: Props) {
     () => runs.filter((r) => selected.has(runKey(r))),
     [runs, selected]
   );
+  const republishableRuns = useMemo(
+    () =>
+      selectedRuns.filter(
+        (r) => r.state === "complete" || r.state === "failed" || r.state === "finalizing"
+      ),
+    [selectedRuns]
+  );
 
   // Batch cancel: loop per-run cancels over the selected non-terminal runs;
   // failures are surfaced after the fact via the next refresh.
@@ -392,6 +401,14 @@ export function StationPage({ instanceID, stationID }: Props) {
               <button
                 class="secondary small"
                 disabled={selectedRuns.length === 0}
+                onClick={() => setBulkRepublishOpen(true)}
+                title="Queue repeat publication for every selected eligible run"
+              >
+                repeat publish selected ({republishableRuns.length})
+              </button>
+              <button
+                class="secondary small"
+                disabled={selectedRuns.length === 0}
                 onClick={() => void cancelSelected()}
                 title="Cancel every selected non-terminal run"
               >
@@ -433,6 +450,16 @@ export function StationPage({ instanceID, stationID }: Props) {
           targets={deleteTargets}
           onClose={() => setDeleteTargets(null)}
           onDone={() => runsQ.refresh()}
+        />
+      )}
+
+      {bulkRepublishOpen && selectedRuns.length > 0 && (
+        <BulkPublicationDialog
+          instanceID={instanceID}
+          stationID={stationID}
+          runs={selectedRuns}
+          onClose={() => setBulkRepublishOpen(false)}
+          onAccepted={() => runsQ.refresh()}
         />
       )}
 

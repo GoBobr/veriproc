@@ -4,12 +4,46 @@
 
 ### Requirement: Run Republication Action
 
-The task detail page SHALL offer operators "repeat publication" for a run with validated output publications; viewers MUST NOT see or invoke it. The action SHALL support overwrite, require a reason for force, display accepted/queued then terminal outcomes, and audit like other run mutations without waiting for file movement.
+Operators SHALL be offered repeat-publication for eligible runs; viewers MUST NOT see or invoke it. Actions SHALL support explicit policy, force reason, queued/terminal outcomes, and audit without waiting for copies. The station view SHALL provide group repeat-publish with per-run outcomes; eligible states are `complete`, `failed`, and `finalizing`, while ineligible rows are reported as skipped. Publication-failed runs are identified by `failure_stage`, not execution retry.
 
 #### Scenario: Operator repeats publication
 - **GIVEN** an operator viewing a run with validated published outputs
 - **WHEN** the operator invokes "repeat publication"
 - **THEN** the console calls the gateway republish endpoint, shows accepted/queued states, and refreshes run/artifact state until terminal per-publication outcomes are visible
+- **AND** when the run failed at publication, the task/run failure reason identifies the publication failure and the execution retry action is not offered as the recovery path
+
+#### Scenario: Publication recovery returns to active observation
+- **GIVEN** an operator viewing a run and task that failed at publication
+- **WHEN** an overwrite republish is accepted
+- **THEN** the page observes the same run return to `finalizing` and the task to `running` while publication is pending
+- **AND** subsequent polling observes either `complete`/`completed` or a return to the publication-failed state without a full page reload
+
+#### Scenario: Operator repeat-publishes selected runs
+- **GIVEN** an operator in station select mode with several complete, failed, and finalizing runs selected
+- **WHEN** the operator chooses **repeat publish selected**, confirms a policy, and submits
+- **THEN** the console invokes the existing per-run republish operation for each eligible selected run and reports accepted and failed outcomes independently without creating a new execution
+
+#### Scenario: Group policy is explicit and safe
+- **GIVEN** the group repeat-publish dialog
+- **WHEN** the operator chooses `skip`, or chooses force without overwrite and a reason
+- **THEN** no request is sent until the required acknowledgement or valid force fields are provided
+- **AND** the default policy is `verify`
+
+#### Scenario: Viewer cannot group repeat-publish
+- **GIVEN** a viewer session
+- **WHEN** the station activity table is rendered
+- **THEN** no selection controls or group repeat-publish action are exposed
+
+#### Scenario: Ineligible selection is not silently discarded
+- **GIVEN** a selection that includes a running run
+- **WHEN** the group repeat-publish dialog is opened
+- **THEN** eligible run count and per-run results make clear that the running run was not submitted
+
+#### Scenario: Partial failures remain visible
+- **GIVEN** a group request where some runs have no validated publications and others are queued
+- **WHEN** the per-run responses arrive
+- **THEN** successful runs show queued publication counts and rejected runs show their server error while the dialog remains open
+- **AND** accepted work is refreshed through normal polling
 
 #### Scenario: Overwrite requires explicit choice
 - **GIVEN** the repeat-publication dialog

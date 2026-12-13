@@ -226,12 +226,12 @@ flowchart TD
   G --> H[Apply verify/overwrite/skip to target]
   H --> I{All publications terminal?}
   I -- Pending --> G
-  I -- Failed --> K[Run remains finalizing with failure_stage=publication]
+  I -- Failed --> K[Run and task failed with failure_stage=publication]
   I -- Published --> J
   J --> L[Evaluate task-out.yaml or default downstream routing]
   L --> M[Completion transaction: downstream tasks exactly once]
   M --> N[Run complete]
-  K --> O[Operator/API may enqueue republish]
+  K --> O[Audited same-run republish reopens finalizing]
   O --> G
 ```
 

@@ -144,27 +144,34 @@ Each output `publish` declaration SHALL support `on_existing` values `verify` (d
 - **WHEN** publication runs
 - **THEN** the target is created and verified using the normal publication postcondition
 
-### Requirement: Publication Failure Holds Finalization
+### Requirement: Publication Failure Requires Recovery
 
-When a required publication fails or conflicts, the run SHALL remain in `finalizing` with `finalization_stage` and `failure_stage` identifying publication and a queryable failure reason. No downstream tasks SHALL be created from unpublished data. Execution, validation, and artifact records already persisted SHALL remain inspectable and MUST NOT be re-executed or duplicated by publication retry.
+When a required publication fails, Finalize SHALL mark the run `failed` with `failure_stage=publication` and a queryable reason; the parent task SHALL also become `failed`. No downstream tasks may be created from unpublished data. Persisted execution artifacts stay inspectable, and publication retries MUST NOT re-execute the run.
 
-#### Scenario: Publication failure blocks downstream
+#### Scenario: Publication failure blocks downstream without appearing active
 - **GIVEN** validated outputs whose required publication fails
 - **WHEN** finalization is evaluated
-- **THEN** the run remains in `finalizing` with publication failure metadata and no dependent downstream task is committed
+- **THEN** the run and task are `failed` with publication failure metadata and no dependent downstream task is committed
+- **AND** station summaries and task queries do not count the run as active work
 
 #### Scenario: Failure is distinguishable from execution failure
 - **GIVEN** a run blocked at publication
 - **WHEN** the run is queried
-- **THEN** its stage/failure metadata identifies publication rather than scheduler execution or output validation
+- **THEN** its state is `failed` and its stage/failure metadata identifies publication rather than scheduler execution or output validation
+
+#### Scenario: Audited republish reopens only publication failure
+- **GIVEN** a run that failed at publication and an execution-failed run
+- **WHEN** an authorized republish is accepted
+- **THEN** only the publication-failed run returns to `finalizing/publication` and its task to `running`, without a new run, retry index, or scheduler job
+- **AND** the execution-failed run keeps its terminal state and failure history
 
 ### Requirement: Run-Scoped Republication
 
 An authorized caller SHALL be able to enqueue repeat publication for a run's validated artifacts without a new run, retry index, station execution, fingerprint/canonicality change, or duplicate downstream task. It SHALL be available for `finalizing`, `complete`, and `failed` runs with validated outputs, support publication selection and audited `on_existing` override, and resume finalization idempotently when a publication block clears. The request SHALL NOT wait for file movement to finish.
 
 #### Scenario: Resume finalization after repair
-- **GIVEN** a run blocked in `finalizing` at the publication stage
-- **WHEN** an authorized republish is accepted and the worker completes every required publication
+- **GIVEN** a run and task in `failed` with `failure_stage=publication` and `finalization_stage=publication`
+- **WHEN** an authorized republish reopens the same run and the worker completes every required publication
 - **THEN** the run resumes finalization and reaches `complete` with downstream tasks created exactly once
 
 #### Scenario: Republish a complete run
@@ -214,3 +221,32 @@ Directory publication MUST NOT require per-child checksum verification before co
 Retention cleanup in a rolling archive MUST NOT delete the artifact record or the original working-root output unless a separate retention policy explicitly allows working-root cleanup.
 
 Implementation status: finalization only persists intents; the control plane and asynchronous worker share transport-neutral publication execution and verification semantics, while only the control plane records lifecycle state. Archive resolution is per assignment and the former single-archive-base limitation is removed.
+
+### Requirement: Run lifecycle states
+
+The implementation MUST define an internal run state machine with the states `pending` (task accepted, run not yet materialized for dispatch), `preparing` (working root, manifests, and job order being created), `ready` (preparation finished, queued for scheduler submission), `dispatched` (scheduler accepted the job, waiting for runtime start), `running` (job executing), `finalizing` (scheduler finished, backend validating outputs and routing)
+
+#### Scenario: Terminal state stability
+- **GIVEN** a run in state `complete`
+- **WHEN** any lifecycle pass observes the run
+- **THEN** the state remains `complete`
+
+#### Scenario: Idempotent re-entry of preparing
+- **GIVEN** a run interrupted in state `preparing`
+- **WHEN** the backend restarts and reconciles
+- **THEN** the run re-enters `preparing` safely, reconciling filesystem and DB, and continues or fails deterministically
+
+#### Scenario: Publication failure is recoverable without re-execution
+- **GIVEN** a run in `failed` with `failure_stage=publication` and `finalization_stage=publication`
+- **WHEN** an authorized same-run republish is accepted
+- **THEN** the run may re-enter `finalizing` at publication without a new run or scheduler job
+- **AND** successful publication resumes completion exactly once
+
+**Additional normative rules for this requirement:**
+
+`complete` (outputs validated, canonical completion decision recorded), `failed` (execution or validation failed irrecoverably, or publication failed pending an explicit recovery action), and `cancelled` (operator or system cancelled).
+The states are normative unless an implementation documents an equivalent model with the same recovery semantics.
+`pending`, `preparing`, `ready`, `dispatched`, `running`, and `finalizing` MUST be idempotent to re-enter; `complete`, `failed`, and `cancelled` are stable terminal states. A `failed` run MUST NOT be revived by scheduler polling, reconciliation, or ordinary task retry creating a new run. The sole same-run exception is an audited republication of a run whose `failure_stage=publication` and whose execution artifacts were already validated: when enqueued work leaves no required publication failed, it MAY transition the same run back to `finalizing/publication` and the parent task to `running`, without changing run identity, working root, fingerprint, or creating a scheduler job.
+The API MAY expose a simplified subset, but the backend MUST preserve enough internal distinction to recover correctly.
+
+Implementation status: there is no separate `dispatching` or `orphaned` state in the current implementation; submission uncertainty between scheduler acceptance and job-record persistence is covered by stale-observation reconciliation for `dispatched`/`running` runs, not by a dedicated run state.

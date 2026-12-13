@@ -761,10 +761,14 @@ button.danger:disabled { opacity: 0.5; cursor: not-allowed; }
   border-bottom: 1px solid var(--border); color: var(--text); font-size: 12px;
 }
 .publication-row:last-child { border-bottom: none; }
+.bulk-publication-row { grid-template-columns: minmax(140px, 1fr) minmax(80px, auto) minmax(180px, 2fr); }
+.bulk-publication-row .publication-state { white-space: normal; overflow-wrap: anywhere; }
 .publication-target { overflow-wrap: anywhere; color: var(--muted); }
 .publication-state { white-space: nowrap; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px; }
 .state-published { color: var(--success, #4caf50); }
-.state-failed { color: var(--danger); }
+.state-failed, .state-error { color: var(--danger); }
+.state-accepted { color: var(--success, #4caf50); }
+.state-ineligible { color: var(--muted); }
 .publication-field { display: flex; flex-direction: column; gap: 4px; }
 .publication-ack { display: flex; flex-direction: row; align-items: flex-start; gap: 6px; }
 .publication-queued { margin: 8px 0; font-size: 12px; }

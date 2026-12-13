@@ -139,6 +139,63 @@ func TestService_SummaryCompletedOutsideWindowNotCounted(t *testing.T) {
 	}
 }
 
+// A publication failure is a terminal failed run, not active station work.
+func TestService_SummaryPublicationFailureIsNotRunning(t *testing.T) {
+	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
+	st, svc := newSummaryTestStore(t, now)
+	ctx := context.Background()
+	if err := st.Tasks().Insert(ctx, &store.TaskRecord{
+		TaskID: "pub-fail", SchemaVersion: "veriproc.task/v1",
+		DestinationStationID: "SCE-1",
+		WindowStart:          now.Add(-time.Hour), WindowEnd: now,
+		State:            "failed",
+		FailureSummary:   "publication failed at verify",
+		LatestRetryIndex: sql.NullInt64{Int64: 0, Valid: true},
+		CreatedAt:        now.Add(-2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("insert task: %v", err)
+	}
+	run := &store.RunRecord{
+		RunID: "run-pub-fail", TaskID: "pub-fail", RetryIndex: 0,
+		StationRevisionID: revisionID("SCE-1", "sha256:sce1"),
+		WorkingRoot:       "/tmp/wr-pub-fail",
+		State:             "failed",
+		FailureReason:     "publication failed at verify",
+		CreatedAt:         now.Add(-time.Hour),
+		TerminalAt:        sql.NullTime{Time: now, Valid: true},
+	}
+	if err := st.Runs().Insert(ctx, run); err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+	if err := st.Runs().SetFinalizationStage(ctx, run.RunID, "publication"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Runs().SetFailureStage(ctx, run.RunID, "publication"); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := svc.Summary(ctx, now.Add(-24*time.Hour), 12)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	station := items[0]
+	if station.RunningCount != 0 || station.Counts.Failure != 1 {
+		t.Fatalf("running=%d failure=%d, want 0/1", station.RunningCount, station.Counts.Failure)
+	}
+	var found bool
+	for _, slot := range station.Slots {
+		if slot.TaskID == "pub-fail" {
+			found = true
+			if slot.Kind != "failed" || slot.State != "failed" {
+				t.Fatalf("slot = %+v, want terminal failed", slot)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("failed publication task missing from slots: %+v", station.Slots)
+	}
+}
+
 func insertAcceptedNoRunTask(t *testing.T, st *store.Store, taskID string, windowEnd time.Time) {
 	t.Helper()
 	if err := st.Tasks().Insert(context.Background(), &store.TaskRecord{

@@ -454,9 +454,12 @@ disk space matters, and `symlink` when a link back to the producing run is accep
 
 Validated output publication is **asynchronous**. Finalization first persists artifact and
 pending publication records, then moves the run through `finalization_stage=publication` to
-`routing` only after every required publication is terminal. A failed publication leaves
-the run `finalizing` with `failure_stage=publication`; no downstream task is created from
-unpublished data. The dispatcher and API stay responsive while a large copy is in progress.
+`routing` only after every required publication is terminal. A terminal publication failure
+moves the run and task to `failed` with `failure_stage=publication` and a queryable failure
+reason, so they do not remain presented as active work. No downstream task is created from
+unpublished data. An explicit, audited same-run republish reopens that recoverable failure
+to `finalizing`/`running`; it does not allocate a new run or scheduler job. The dispatcher
+and API stay responsive while a large copy is in progress.
 
 `publish.on_existing` controls what happens when the archive target already exists:
 
@@ -468,7 +471,8 @@ unpublished data. The dispatcher and API stay responsive while a large copy is i
 
 Verification never computes checksums or opens the whole file just to compare bytes. It uses
 object kind, size, device/inode identity, mtime, symlink link text, and the identity recorded
-before the atomic rename. Operator republish is explicit and audited; see
+before the atomic rename. A failed `verify`/`unverified` attempt does not make the existing
+foreign target authoritative for the next attempt. Operator republish is explicit and audited; see
 [CLI §8.8](08-cli.md#88-run-republish) and [REST API §9.7](09-rest-api.md#97-republication).
 
 ## 6.6 Downstream routing

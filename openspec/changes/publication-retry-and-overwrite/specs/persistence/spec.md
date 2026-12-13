@@ -42,17 +42,22 @@ The store-backed control plane SHALL be the only component that creates intents,
 
 ### Requirement: Run Publication Stage Persistence
 
-Run records SHALL persist `finalization_stage` and `failure_stage` so a publication-blocked run remains distinguishable from a scheduler or validation failure. A run blocked by publication SHALL retain state `finalizing`, and completing finalization after a successful republication SHALL clear the publication failure marker while preserving publication attempt history.
+Run records SHALL persist `finalization_stage`, `failure_stage`, and failure reason. A terminal publication failure SHALL set the run and task to `failed`, retain the publication cursor, and survive restart without becoming active work. Only an audited same-run republish may reopen it when no required publication remains failed; final completion clears active failure data while preserving attempts.
 
-#### Scenario: Publication-blocked run survives restart
-- **GIVEN** a run blocked in `finalizing` with `failure_stage=publication`
+#### Scenario: Publication-failed run survives restart
+- **GIVEN** a run in `failed` with `failure_stage=publication` and `finalization_stage=publication`
 - **WHEN** the backend restarts
-- **THEN** the run and its stage/failure metadata are recovered and remain eligible for publication retry
+- **THEN** the run and its stage/failure metadata remain failed and eligible for an explicit publication retry without being polled as active execution
+
+#### Scenario: Republish reopens publication-failed run
+- **GIVEN** a terminally publication-failed run with a failed publication
+- **WHEN** an authorized overwrite republish is accepted
+- **THEN** the same run becomes `finalizing` with its publication stage retained and no new run or scheduler job is created
 
 #### Scenario: Completion clears active failure marker
-- **GIVEN** a publication-blocked run whose required publications subsequently all publish
+- **GIVEN** a publication-failed run whose required publications subsequently all publish after an accepted same-run republish
 - **WHEN** finalization completes
-- **THEN** the run becomes `complete` and no active publication failure marker remains
+- **THEN** the run becomes `complete` and no active publication failure marker or failure reason remains
 
 ## MODIFIED Requirements
 

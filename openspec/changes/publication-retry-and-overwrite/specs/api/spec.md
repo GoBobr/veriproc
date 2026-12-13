@@ -11,10 +11,11 @@
 - **WHEN** an authorized caller posts a valid republish request
 - **THEN** the response is `202 Accepted`, contains one accepted entry per selected publication with its queued/current state, and no new run, task, or scheduler job exists
 
-#### Scenario: Publication-blocked run completes after accepted work
-- **GIVEN** a run in `finalizing` with `failure_stage=publication` and one failed required publication
-- **WHEN** an authorized republish is accepted and the asynchronous worker successfully publishes that record
-- **THEN** the run is released from the publication block and subsequent run queries reflect the resulting state and stage
+#### Scenario: Publication-failed run completes after accepted work
+- **GIVEN** a run in `failed` with `failure_stage=publication`, `finalization_stage=publication`, and one failed required publication
+- **WHEN** an authorized republish is accepted
+- **THEN** the response reports the same run reopened to `finalizing/publication` without a new run or job
+- **AND** after the asynchronous worker successfully publishes the record, run/task queries reflect `complete`/`completed` and clear the active failure
 
 #### Scenario: Unknown publication identifier rejected
 - **GIVEN** a valid run and a request naming a publication that does not belong to it

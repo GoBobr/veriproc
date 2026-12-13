@@ -56,14 +56,19 @@ The **publisher** loop:
 Publication is **asynchronous at the execution layer but a completion gate**: finalization
 persists intents and returns. The run stays `finalizing` (with `finalization_stage=publication`)
 until all required publications are terminal, then routing creates downstream tasks exactly
-once. A failed or `unverified` target leaves the run publication-blocked with
-`failure_stage=publication`; client requests and dispatcher polls continue normally.
+once. A failed or `unverified` target transitions the run **and task** to `failed` with
+`failure_stage=publication`, retaining `finalization_stage=publication` and a failure reason;
+they no longer appear as active work. Only an audited same-run republish can reopen this
+recoverable failure. Client requests and dispatcher polls for other work continue normally.
 
 Use `veriproc run republish TASK_ID/rN` (or `POST /api/v1/runs/{run_id}/republish`) after
-correcting the target/archive. The call only enqueues work and returns `202 Accepted`; it
-never copies bytes inline. Select individual publications with `--publication`, override
-the policy with `--on-existing verify|overwrite|skip`, and supply `--force --reason "…"`
-for an audited overwrite of a target already consumed as a downstream input.
+correcting the target/archive. For a publication-failed run, acceptance changes that same
+run to `finalizing/publication` and its task to `running` when no other required publication
+remains failed; no new run, retry index, or scheduler job is created. The call only enqueues
+work and returns `202 Accepted`; it never copies bytes inline. Select individual publications
+with `--publication`, override the policy with `--on-existing verify|overwrite|skip`, and
+supply `--force --reason "…"` for an audited overwrite of a target already consumed as a
+downstream input.
 
 Inspect publication outcomes in the run's `logs/publication.log` (also exposed
 by `veriproc logs TASK_ID/rN` as a `PUBLICATION_LOG` artifact). It is written by

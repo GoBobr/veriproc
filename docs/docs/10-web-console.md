@@ -432,10 +432,11 @@ The **Select** button next to **Config** toggles a checkbox column (operators on
 
 - **Select all / unselect all** via the header checkbox, scoped to the current page; the
   selection persists across client-side sorting within the page.
-- While active, a separate button group appears: **cancel selected** (loops per-run
-  cancels over the selected non-terminal runs) and **delete selected** (one aggregated
-  delete dialog merging the per-run dry-run reports; deletions run sequentially and
-  partial failures are surfaced).
+- While active, a separate button group appears: **repeat publish selected** (for
+  selected `complete`, `failed`, or `finalizing` runs), **cancel selected** (loops
+  per-run cancels over the selected non-terminal runs), and **delete selected** (one
+  aggregated delete dialog merging the per-run dry-run reports; deletions run
+  sequentially and partial failures are surfaced).
 - Leaving select mode (**Done**) clears the selection.
 
 ### Task page
@@ -467,6 +468,21 @@ response is shown as **queued**, never as completed. The page then polls the
 normal run/artifact representations and shows terminal per-publication outcomes,
 including `skipped_existing`. Acceptance and failure are audited with subject,
 instance, task, and retry identity. Viewers cannot see or invoke the action.
+
+For a run that failed at publication, the task header shows `failed` and the
+publication failure reason. The execution **restart** action is hidden because
+re-running the science processor is not the recovery mechanism; **repeat
+publication** remains available. After an accepted repair, the same run returns
+to `finalizing` and the task to `running` while publication is pending.
+
+The station activity view's **repeat publish selected** action applies the same
+common policy to all validated publications of each selected eligible run, using
+the existing per-run gateway endpoint with bounded browser concurrency. The
+dialog shows queued counts and independent server errors per run; a partial
+success does not hide rejected runs. Ineligible selected rows such as a running
+execution are shown as skipped and are not submitted. There is deliberately no
+separate bulk upstream write: authorization, audit, and per-run lifecycle
+semantics remain identical to single-run republication.
 
 Gateway routes:
 
