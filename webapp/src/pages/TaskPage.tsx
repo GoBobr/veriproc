@@ -4,10 +4,13 @@ import { useFetch, usePoll } from "../state/poll";
 import { DeleteDialog, type DeleteTarget } from "../components/DeleteDialog";
 import { PublicationDialog } from "../components/PublicationDialog";
 import { stationHref } from "../state/router";
+import type { ComponentChildren } from "preact";
 import type {
   PreviewResponse,
   Publication,
   RunArtifactsResponse,
+  SearchMatch,
+  TreeEntry,
   TreeResponse,
 } from "../api/types";
 
@@ -268,6 +271,45 @@ export function TaskPage({ instanceID, taskID, initialRetry }: Props) {
   );
 }
 
+interface PreviewState {
+  path: string;
+  kind: string;
+  content: string;
+  startOffset: number;
+  endOffset: number;
+  size: number;
+  modTime?: string;
+  createdAt?: string;
+  reason?: string;
+  truncated: boolean;
+  chunkBytes: number;
+}
+
+interface SearchState {
+  query: string;
+  path: string;
+  matches: SearchMatch[];
+  nextCursor: string | null;
+  size: number;
+  modTime?: string;
+}
+
+function toPreviewState(path: string, data: PreviewResponse): PreviewState {
+  return {
+    path,
+    kind: data.kind,
+    content: data.content ?? "",
+    startOffset: data.offset,
+    endOffset: data.offset + data.bytes_returned,
+    size: data.size,
+    modTime: data.mod_time,
+    createdAt: data.created_at,
+    reason: data.reason,
+    truncated: data.truncated,
+    chunkBytes: Math.max(1, data.bytes_returned),
+  };
+}
+
 function RunBrowser({
   instanceID,
   taskID,
@@ -283,11 +325,24 @@ function RunBrowser({
   const [path, setPath] = useState("");
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [previewIsImage, setPreviewIsImage] = useState(false);
+  const [symlinkInfo, setSymlinkInfo] = useState<TreeEntry | null>(null);
   const [imageBlobURL, setImageBlobURL] = useState<string | null>(null);
   const prevBlobRef = useRef<string | null>(null);
   const [previewMode, setPreviewMode] = useState<"head" | "tail">("head");
   const [follow, setFollow] = useState(false);
   const [wrap, setWrap] = useState(false);
+  const [preview, setPreview] = useState<PreviewState | null>(null);
+  const [previewErr, setPreviewErr] = useState<Error | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [search, setSearch] = useState<SearchState | null>(null);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchErr, setSearchErr] = useState<string | null>(null);
+  const [loadingMatches, setLoadingMatches] = useState(false);
+  const searchReqRef = useRef(0);
   const previewPaneRef = useRef<HTMLDivElement | null>(null);
   const treeQ = useFetch<TreeResponse>(
     () => client.listTree(instanceID, taskID, retryIndex, path),
@@ -298,6 +353,12 @@ function RunBrowser({
     if (treeQ.data?.working_root) onWorkingRoot(treeQ.data.working_root);
   }, [treeQ.data?.working_root]);
 
+  // Debounce search input so whole-file scans follow operator typing.
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(searchInput.trim()), 200);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
   // Fetch image as blob URL (with auth header) whenever an image file is selected.
   useEffect(() => {
     if (prevBlobRef.current) {
@@ -305,7 +366,7 @@ function RunBrowser({
       prevBlobRef.current = null;
       setImageBlobURL(null);
     }
-    if (!previewPath || !previewIsImage) return;
+    if (!previewPath || !previewIsImage || symlinkInfo) return;
     let cancelled = false;
     client.fetchImageBlob(instanceID, taskID, retryIndex, previewPath).then((url) => {
       if (cancelled) { URL.revokeObjectURL(url); return; }
@@ -313,24 +374,228 @@ function RunBrowser({
       setImageBlobURL(url);
     }).catch(() => {});
     return () => { cancelled = true; };
-  }, [previewPath, previewIsImage, retryIndex]);
+  }, [previewPath, previewIsImage, retryIndex, reloadTick, symlinkInfo]);
 
-  const prevQ = usePoll<PreviewResponse | null>(
-    async () =>
-      previewPath && !previewIsImage
-        ? await client.previewFile(instanceID, taskID, retryIndex, previewPath, {
-            mode: previewMode,
-          })
-        : null,
-    follow ? 2000 : 0,
-    [previewPath, previewIsImage, retryIndex, previewMode]
-  );
-
+  // Load the initial preview window for the selected file and mode.
   useEffect(() => {
-    if (follow && previewPaneRef.current) {
-      previewPaneRef.current.scrollTop = previewPaneRef.current.scrollHeight;
+    if (!previewPath || previewIsImage || symlinkInfo) {
+      setPreview(null);
+      setPreviewErr(null);
+      setPreviewLoading(false);
+      return;
     }
-  }, [follow, prevQ.data?.content]);
+    let cancelled = false;
+    setPreviewErr(null);
+    setPreviewLoading(true);
+    client.previewFile(instanceID, taskID, retryIndex, previewPath, { mode: previewMode })
+      .then((data) => {
+        if (cancelled) return;
+        setPreview(toPreviewState(previewPath, data));
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setPreview(null);
+        setPreviewErr(e as Error);
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [instanceID, taskID, retryIndex, previewPath, previewIsImage, previewMode, reloadTick, symlinkInfo]);
+
+  // Poll the tail while follow is enabled, replacing the accumulated window
+  // with the latest tail view.
+  useEffect(() => {
+    if (!follow || !previewPath || previewIsImage || symlinkInfo) return;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      try {
+        const data = await client.previewFile(instanceID, taskID, retryIndex, previewPath, { mode: "tail" });
+        if (cancelled) return;
+        setPreview(toPreviewState(previewPath, data));
+        setPreviewErr(null);
+        if (previewPaneRef.current) {
+          previewPaneRef.current.scrollTop = previewPaneRef.current.scrollHeight;
+        }
+      } catch (e) {
+        if (!cancelled) setPreviewErr(e as Error);
+      }
+    }, 2000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [follow, previewPath, previewIsImage, retryIndex, symlinkInfo]);
+
+  const textKind = preview?.kind === "text" || preview?.kind === "log";
+
+  // Whole-file search. Each query change starts at the beginning; the server
+  // paginates matching lines with an opaque continuation cursor.
+  useEffect(() => {
+    const q = debouncedQuery;
+    if (!previewPath || previewIsImage || symlinkInfo || !q || !textKind) {
+      searchReqRef.current++;
+      setSearch(null);
+      setSearchErr(null);
+      setSearchLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const reqId = ++searchReqRef.current;
+    setSearch(null);
+    setSearchErr(null);
+    setSearchLoading(true);
+    client.searchFile(instanceID, taskID, retryIndex, previewPath, q)
+      .then((res) => {
+        if (cancelled || reqId !== searchReqRef.current) return;
+        setSearch({
+          query: q,
+          path: previewPath,
+          matches: res.matches ?? [],
+          nextCursor: res.next_cursor || null,
+          size: res.size,
+          modTime: res.mod_time,
+        });
+      })
+      .catch((e) => {
+        if (cancelled || reqId !== searchReqRef.current) return;
+        setSearch(null);
+        setSearchErr((e as Error).message);
+      })
+      .finally(() => {
+        if (!cancelled && reqId === searchReqRef.current) setSearchLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [debouncedQuery, previewPath, previewIsImage, retryIndex, symlinkInfo, reloadTick, textKind]);
+
+  const loadMorePreview = async () => {
+    if (!preview || loadingMore || !textKind) return;
+    const canLoad = previewMode === "head"
+      ? preview.endOffset < preview.size
+      : preview.startOffset > 0;
+    if (!canLoad) return;
+    setLoadingMore(true);
+    try {
+      let resp: PreviewResponse;
+      if (previewMode === "head") {
+        resp = await client.previewFile(instanceID, taskID, retryIndex, preview.path, {
+          mode: "head",
+          offset: preview.endOffset,
+          limit: preview.chunkBytes,
+        });
+      } else {
+        const end = preview.startOffset;
+        const start = Math.max(0, end - preview.chunkBytes);
+        resp = await client.previewFile(instanceID, taskID, retryIndex, preview.path, {
+          mode: "tail",
+          offset: start,
+          limit: Math.max(1, end - start),
+        });
+      }
+      setPreview((prev) => {
+        if (!prev || prev.path !== preview.path) return prev;
+        if (previewMode === "head") {
+          const nextEnd = resp.bytes_returned > 0
+            ? resp.offset + resp.bytes_returned
+            : resp.size;
+          return {
+            ...prev,
+            content: prev.content + (resp.content ?? ""),
+            endOffset: Math.max(prev.endOffset, nextEnd),
+            size: resp.size,
+            kind: resp.kind,
+            modTime: resp.mod_time,
+            createdAt: resp.created_at,
+            reason: resp.reason,
+            truncated: resp.truncated,
+          };
+        }
+        const requestedStart = Math.max(0, prev.startOffset - prev.chunkBytes);
+        const nextStart = resp.bytes_returned > 0 ? resp.offset : requestedStart;
+        return {
+          ...prev,
+          content: (resp.content ?? "") + prev.content,
+          startOffset: Math.min(prev.startOffset, nextStart),
+          size: resp.size,
+          kind: resp.kind,
+          modTime: resp.mod_time,
+          createdAt: resp.created_at,
+          reason: resp.reason,
+          truncated: resp.truncated,
+        };
+      });
+    } catch (e) {
+      setPreviewErr(e as Error);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const loadMoreMatches = async () => {
+    if (!search?.nextCursor || loadingMatches || !previewPath) return;
+    setLoadingMatches(true);
+    const reqId = searchReqRef.current;
+    try {
+      const res = await client.searchFile(
+        instanceID, taskID, retryIndex, previewPath, search.query, search.nextCursor
+      );
+      if (reqId !== searchReqRef.current) return;
+      setSearch((prev) => prev ? {
+        ...prev,
+        matches: [...prev.matches, ...(res.matches ?? [])],
+        nextCursor: res.next_cursor || null,
+        size: res.size,
+        modTime: res.mod_time,
+      } : prev);
+    } catch {
+      // The file may have changed between pages: restart from the beginning.
+      if (reqId === searchReqRef.current) {
+        setSearch(null);
+        setSearchErr(null);
+        setReloadTick((t) => t + 1);
+      }
+    } finally {
+      setLoadingMatches(false);
+    }
+  };
+
+  const selectEntry = (e: TreeEntry) => {
+    setSearchInput("");
+    setDebouncedQuery("");
+    setSearch(null);
+    setSearchErr(null);
+    setFollow(false);
+    setPreview(null);
+    setPreviewErr(null);
+    if (e.kind === "symlink" && e.symlink_escapes) {
+      setPreviewPath(null);
+      setPreviewIsImage(false);
+      setSymlinkInfo(e);
+      return;
+    }
+    setSymlinkInfo(null);
+    if (e.is_dir) {
+      setPath(e.path);
+      return;
+    }
+    const isImg = IMAGE_EXTS.has(extOf(e.name));
+    setPreviewPath(e.path);
+    setPreviewIsImage(isImg);
+    if (!isImg) {
+      setPreviewMode(e.kind === "log" || e.size > 256 * 1024 ? "tail" : "head");
+    }
+  };
+
+  const query = debouncedQuery;
+  const searching = query !== "";
+  const canLoadMore = !!preview && textKind && (
+    previewMode === "head" ? preview.endOffset < preview.size : preview.startOffset > 0
+  );
+  const loadMoreLabel = loadingMore
+    ? "Loading…"
+    : previewMode === "tail" ? "↑ Load more" : "Load more ↓";
+  const binaryDateLabel = preview?.createdAt ? "created" : "modified";
+  const binaryDateValue = preview?.createdAt || preview?.modTime;
+  const previewTruncated = !!preview && (
+    previewMode === "head" ? preview.endOffset < preview.size : preview.startOffset > 0
+  );
 
   return (
     <div class="split-panes">
@@ -339,7 +604,7 @@ function RunBrowser({
         {path && (
           <button
             class="secondary"
-            onClick={() => setPath(parentPath(path))}
+            onClick={() => { setPath(parentPath(path)); setSymlinkInfo(null); }}
             style={{ marginBottom: "6px" }}
           >
             ↑ up
@@ -350,21 +615,22 @@ function RunBrowser({
           {(treeQ.data?.entries ?? []).map((e) => (
             <li
               key={e.path}
-              class={e.is_dir ? "dir" : ""}
-              onClick={() => {
-                if (e.is_dir) setPath(e.path);
-                else {
-                  const isImg = IMAGE_EXTS.has(extOf(e.name));
-                  setPreviewPath(e.path);
-                  setPreviewIsImage(isImg);
-                  if (!isImg) {
-                    setPreviewMode(e.kind === "log" || e.size > 256 * 1024 ? "tail" : "head");
-                    setFollow(false);
-                  }
-                }
-              }}
+              data-entry={e.name}
+              class={[
+                e.is_dir ? "dir" : "",
+                e.kind === "symlink" ? "symlink" : "",
+                e.kind === "symlink" && e.symlink_escapes ? "symlink-escape" : "",
+              ].filter(Boolean).join(" ")}
+              title={e.symlink_target ? `symlink → ${e.symlink_target}` : undefined}
+              onClick={() => selectEntry(e)}
             >
               <span>{e.name}</span>
+              {e.kind === "symlink" && (
+                <span class="symlink-target">
+                  → {e.symlink_target || "?"}
+                  {e.symlink_escapes ? " (outside working root)" : ""}
+                </span>
+              )}
               {!e.is_dir && <span class="size">{e.size}b</span>}
             </li>
           ))}
@@ -372,25 +638,16 @@ function RunBrowser({
       </div>
       <div class={`preview-pane${!previewIsImage && wrap ? " wrap" : ""}`}>
         <div class="toolbar">
-          <span>{previewPath || "(select a file)"}</span>
-          {!previewIsImage && prevQ.data?.truncated && <span class="truncated">truncated</span>}
-          {!previewIsImage && prevQ.data && previewMode === "tail" && (
-            <span class="preview-offset">byte {prevQ.data.offset}+</span>
+          <span>{symlinkInfo ? symlinkInfo.path : (previewPath || "(select a file)")}</span>
+          {!previewIsImage && !symlinkInfo && previewTruncated && <span class="truncated">truncated</span>}
+          {!previewIsImage && !symlinkInfo && preview && previewMode === "tail" && (
+            <span class="preview-offset">byte {preview.startOffset}+</span>
           )}
           {previewIsImage ? (
             <button
               class="secondary small"
               disabled={!previewPath}
-              onClick={() => {
-                // Re-trigger the image fetch by toggling.
-                setImageBlobURL(null);
-                if (previewPath)
-                  client.fetchImageBlob(instanceID, taskID, retryIndex, previewPath).then((url) => {
-                    if (prevBlobRef.current) URL.revokeObjectURL(prevBlobRef.current);
-                    prevBlobRef.current = url;
-                    setImageBlobURL(url);
-                  }).catch(() => {});
-              }}
+              onClick={() => setReloadTick((t) => t + 1)}
             >
               refresh
             </button>
@@ -399,7 +656,7 @@ function RunBrowser({
               <button
                 class="secondary small"
                 disabled={!previewPath}
-                onClick={() => prevQ.refresh()}
+                onClick={() => setReloadTick((t) => t + 1)}
               >
                 refresh
               </button>
@@ -435,31 +692,180 @@ function RunBrowser({
                 />{" "}
                 wrap
               </label>
+              {textKind && (
+                <>
+                  <div class="log-search-wrap">
+                    <input
+                      type="search"
+                      class="log-search"
+                      placeholder="search in file…"
+                      aria-label="search log lines"
+                      value={searchInput}
+                      onInput={(e) => setSearchInput((e.target as HTMLInputElement).value)}
+                    />
+                    {searchInput !== "" && (
+                      <button
+                        type="button"
+                        class="log-search-clear"
+                        aria-label="clear search"
+                        title="Clear search"
+                        onClick={() => {
+                          searchReqRef.current++;
+                          setSearchInput("");
+                          setDebouncedQuery("");
+                          setSearch(null);
+                          setSearchErr(null);
+                          setSearchLoading(false);
+                        }}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                  {searching && (
+                    <span class="search-count">
+                      {searchLoading
+                        ? "searching…"
+                        : search
+                          ? `${search.matches.length}${search.nextCursor ? "+" : ""} lines`
+                          : ""}
+                    </span>
+                  )}
+                </>
+              )}
             </>
           )}
         </div>
         <div class="preview-body" ref={previewPaneRef}>
-          {previewIsImage && imageBlobURL && (
+          {symlinkInfo && (
+            <div class="binary symlink-info" data-testid="symlink-info">
+              <div>symlink: {symlinkInfo.path}</div>
+              <div class="symlink-target">→ {symlinkInfo.symlink_target || "(unknown target)"}</div>
+              {symlinkInfo.symlink_escapes && (
+                <div>target is outside the working root; not followed</div>
+              )}
+            </div>
+          )}
+          {!symlinkInfo && previewIsImage && imageBlobURL && (
             <img
               src={imageBlobURL}
               alt={previewPath ?? ""}
               style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", display: "block", margin: "auto" }}
             />
           )}
-          {previewIsImage && !imageBlobURL && previewPath && (
+          {!symlinkInfo && previewIsImage && !imageBlobURL && previewPath && (
             <div class="binary">loading image…</div>
           )}
-          {!previewIsImage && prevQ.error && <div class="degraded-msg">preview: {prevQ.error.message}</div>}
-          {!previewIsImage && prevQ.data && prevQ.data.kind === "binary" && (
-            <div class="binary">{prevQ.data.reason || "binary file"}</div>
+          {!symlinkInfo && !previewIsImage && previewErr && (
+            <div class="degraded-msg">preview: {previewErr.message}</div>
           )}
-          {!previewIsImage && prevQ.data && (prevQ.data.kind === "text" || prevQ.data.kind === "log") && (
-            <pre>{prevQ.data.content || ""}</pre>
+          {!symlinkInfo && !previewIsImage && previewLoading && !preview && (
+            <div class="binary">loading…</div>
+          )}
+          {!symlinkInfo && !previewIsImage && preview && preview.kind === "binary" && (
+            <div class="binary" data-testid="binary-info">
+              <div>{preview.reason || "binary file"}</div>
+              <div class="binary-meta" data-testid="binary-meta">
+                <span>size: {preview.size} bytes</span>
+                {binaryDateValue && (
+                  <span>{binaryDateLabel}: {fmtTime(binaryDateValue)}</span>
+                )}
+              </div>
+            </div>
+          )}
+          {!symlinkInfo && !previewIsImage && textKind && searching && (
+            <>
+              {searchLoading && <div class="binary">searching…</div>}
+              {!searchLoading && searchErr && (
+                <div class="degraded-msg">search: {searchErr}</div>
+              )}
+              {!searchLoading && !searchErr && search && (
+                <>
+                  {search.matches.length === 0 ? (
+                    <div class="log-empty">no matching lines</div>
+                  ) : (
+                    <div class="log-lines" data-testid="log-search-results">
+                      {search.matches.map((m, i) => (
+                        <div class="log-line" key={`${m.line_number}-${i}`}>
+                          <span class="line-no">{m.line_number}</span>
+                          <span>
+                            {highlightMatch(m.text, search.query)}
+                            {m.truncated && <span class="line-truncated">… (truncated)</span>}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {search.nextCursor && (
+                    <button
+                      class="secondary small load-more"
+                      data-testid="load-more-matches"
+                      disabled={loadingMatches}
+                      onClick={() => void loadMoreMatches()}
+                    >
+                      {loadingMatches ? "Loading…" : "Load more matches"}
+                    </button>
+                  )}
+                </>
+              )}
+            </>
+          )}
+          {!symlinkInfo && !previewIsImage && textKind && !searching && preview && (
+            <>
+              {previewMode === "tail" && (
+                canLoadMore ? (
+                  <button
+                    class="secondary small load-more"
+                    data-testid="load-more"
+                    disabled={loadingMore || follow}
+                    onClick={() => void loadMorePreview()}
+                  >
+                    {loadMoreLabel}
+                  </button>
+                ) : preview.startOffset <= 0 ? (
+                  <div class="preview-boundary" data-testid="start-of-file">start of file</div>
+                ) : null
+              )}
+              <pre data-testid="preview-content">{preview.content}</pre>
+              {previewMode === "head" && (
+                canLoadMore ? (
+                  <button
+                    class="secondary small load-more"
+                    data-testid="load-more"
+                    disabled={loadingMore || follow}
+                    onClick={() => void loadMorePreview()}
+                  >
+                    {loadMoreLabel}
+                  </button>
+                ) : preview.endOffset >= preview.size ? (
+                  <div class="preview-boundary" data-testid="end-of-file">end of file</div>
+                ) : null
+              )}
+            </>
           )}
         </div>
       </div>
     </div>
   );
+}
+
+function highlightMatch(text: string, query: string): ComponentChildren {
+  if (!query) return text;
+  const lower = text.toLowerCase();
+  const q = query.toLowerCase();
+  const parts: ComponentChildren[] = [];
+  let from = 0;
+  let key = 0;
+  while (from <= text.length) {
+    const idx = lower.indexOf(q, from);
+    if (idx < 0) break;
+    if (idx > from) parts.push(text.slice(from, idx));
+    parts.push(<mark key={key++}>{text.slice(idx, idx + query.length)}</mark>);
+    from = idx + query.length;
+    if (q.length === 0) break;
+  }
+  if (from < text.length) parts.push(text.slice(from));
+  return parts;
 }
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif", ".svg"]);

@@ -1018,9 +1018,19 @@ func (g *Gateway) handleRunFile(w http.ResponseWriter, r *http.Request) {
 			limit = parsed
 		}
 	}
+	var offset *int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "offset must be a non-negative integer")
+			return
+		}
+		offset = &parsed
+	}
 	out, err := PreviewFileWithOptions(wr, rel, PreviewOptions{
 		MaxBytes: limit,
 		Mode:     r.URL.Query().Get("mode"),
+		Offset:   offset,
 	})
 	if err != nil {
 		switch {
@@ -1030,6 +1040,51 @@ func (g *Gateway) handleRunFile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "not_found", "file not found")
 		case errors.Is(err, ErrIsDirectory):
 			writeErr(w, http.StatusBadRequest, "is_directory", "target is a directory")
+		default:
+			writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleRunSearch searches the complete selected text/log file for a
+// case-insensitive literal substring and returns a bounded page of matching
+// lines.
+func (g *Gateway) handleRunSearch(w http.ResponseWriter, r *http.Request) {
+	wr, _, ok := g.openRunWorkingRoot(w, r)
+	if !ok {
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	if rel == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "path query param required")
+		return
+	}
+	query := r.URL.Query().Get("q")
+	if strings.TrimSpace(query) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "q query param required")
+		return
+	}
+	out, err := SearchFile(r.Context(), wr, rel, query, r.URL.Query().Get("cursor"), g.cfg.UI.PreviewMaxBytes)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrInvalidQuery):
+			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		case errors.Is(err, ErrInvalidCursor):
+			writeErr(w, http.StatusBadRequest, "invalid_cursor", err.Error())
+		case errors.Is(err, ErrFileChanged):
+			writeErr(w, http.StatusConflict, "file_changed", err.Error())
+		case errors.Is(err, ErrPathEscape) || errors.Is(err, ErrSymlinkEsc):
+			writeErr(w, http.StatusBadRequest, "path_escape", err.Error())
+		case errors.Is(err, ErrNotFoundFS):
+			writeErr(w, http.StatusNotFound, "not_found", "file not found")
+		case errors.Is(err, ErrIsDirectory):
+			writeErr(w, http.StatusBadRequest, "is_directory", "target is a directory")
+		case errors.Is(err, ErrNotText):
+			writeErr(w, http.StatusBadRequest, "not_text", "file is not text")
+		case errors.Is(err, context.Canceled):
+			return
 		default:
 			writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		}

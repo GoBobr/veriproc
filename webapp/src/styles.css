@@ -127,16 +127,19 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
      is enforced on the item itself via max-width so a lone card on a wide
      row doesn't stretch beyond the configured maximum. */
   grid-template-columns: repeat(auto-fill, minmax(var(--card-min-width, 380px), 1fr));
-  gap: 14px;
-  padding: 14px;
+  gap: 10px;
+  padding: 10px;
+  justify-items: start;
 }
 .instance-block {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 12px;
+  width: 100%;
   max-width: var(--card-max-width, 520px);
-  justify-self: center;
+  justify-self: start;
+  margin: 0;
 }
 .instance-block.degraded { border-color: var(--danger); }
 .instance-header {
@@ -772,3 +775,85 @@ button.danger:disabled { opacity: 0.5; cursor: not-allowed; }
 .publication-field { display: flex; flex-direction: column; gap: 4px; }
 .publication-ack { display: flex; flex-direction: row; align-items: flex-start; gap: 6px; }
 .publication-queued { margin: 8px 0; font-size: 12px; }
+
+.tree-pane li.symlink { color: var(--warn, #e0a458); }
+.tree-pane li .symlink-target {
+  color: var(--muted);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+}
+.tree-pane li.symlink-escape .symlink-target { color: var(--danger); }
+.preview-pane .log-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.preview-pane .log-search {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 11px;
+  padding: 2px 20px 2px 6px;
+  border-radius: 3px;
+  min-width: 130px;
+}
+.preview-pane .log-search-clear {
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 3px;
+  cursor: pointer;
+}
+.preview-pane .log-search-clear:hover { color: var(--text); }
+.preview-pane .search-count { color: var(--muted); font-size: 10px; }
+.preview-pane .log-lines {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px;
+  white-space: pre;
+  overflow-x: auto;
+}
+.preview-pane.wrap .log-lines { white-space: pre-wrap; word-break: break-all; }
+.preview-pane .log-line { min-height: 1.2em; display: flex; gap: 8px; }
+.preview-pane .log-line .line-no {
+  color: var(--muted);
+  user-select: none;
+  min-width: 4ch;
+  text-align: right;
+  flex: 0 0 auto;
+}
+.preview-pane .log-lines mark {
+  background: var(--paused);
+  color: black;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.preview-pane .log-empty { color: var(--muted); font-style: italic; font-size: 12px; padding: 8px; }
+.preview-pane .load-more { display: block; margin: 6px auto; }
+.preview-pane .preview-boundary {
+  color: var(--muted);
+  font-size: 10px;
+  text-align: center;
+  padding: 4px;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+.preview-pane .line-truncated { color: var(--warn, #e0a458); font-style: italic; margin-left: 6px; }
+.preview-pane .binary-meta {
+  display: flex;
+  gap: 12px;
+  justify-content: center;
+  margin-top: 8px;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-style: normal;
+}
+.preview-pane .symlink-info { word-break: break-all; }
+.preview-pane .symlink-info .symlink-target { color: var(--warn, #e0a458); }

@@ -90,7 +90,7 @@ type DashboardInstance struct {
 // Ordering policies:
 //   - status_grouped (default): running, queued (including accepted tasks
 //     with no run), failed/cancelled, completed, then empty slots; task ID
-//     ascending within each group.
+//     descending within each group.
 //   - task_id: all non-empty occupants by task ID ascending, then empty slots.
 //   - created_at: all non-empty occupants by owning task creation time newest
 //     first, task ID ascending for ties, missing timestamps last by task ID,
@@ -210,12 +210,12 @@ func ExpandStationRow(
 			})
 		}
 	} else {
-		// Default status_grouped: stable task-ID order inside each status
-		// pool, with actionable work before ephemeral completed history.
-		sort.SliceStable(running, func(i, j int) bool { return running[i].TaskID < running[j].TaskID })
-		sort.SliceStable(queued, func(i, j int) bool { return queued[i].TaskID < queued[j].TaskID })
-		sort.SliceStable(completed, func(i, j int) bool { return completed[i].TaskID < completed[j].TaskID })
-		sort.SliceStable(failed, func(i, j int) bool { return failed[i].TaskID < failed[j].TaskID })
+		// Default status_grouped: stable task-ID descending order inside each
+		// status pool, with actionable work before ephemeral completed history.
+		sort.SliceStable(running, func(i, j int) bool { return running[i].TaskID > running[j].TaskID })
+		sort.SliceStable(queued, func(i, j int) bool { return queued[i].TaskID > queued[j].TaskID })
+		sort.SliceStable(completed, func(i, j int) bool { return completed[i].TaskID > completed[j].TaskID })
+		sort.SliceStable(failed, func(i, j int) bool { return failed[i].TaskID > failed[j].TaskID })
 		ordered = append(ordered, running...)
 		ordered = append(ordered, queued...)
 		ordered = append(ordered, failed...)

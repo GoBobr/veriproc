@@ -106,6 +106,8 @@ export interface TreeEntry {
   size: number;
   mod_time: string;
   kind: string;
+  symlink_target?: string;
+  symlink_escapes?: boolean;
 }
 
 export interface TreeResponse {
@@ -119,12 +121,30 @@ export interface PreviewResponse {
   path: string;
   kind: string;
   size: number;
+  mod_time?: string;
+  created_at?: string;
   offset: number;
   mode?: string;
   truncated: boolean;
   bytes_returned: number;
   content?: string;
   reason?: string;
+}
+
+export interface SearchMatch {
+  line_number: number;
+  text: string;
+  truncated?: boolean;
+}
+
+export interface SearchResponse {
+  working_root: string;
+  path: string;
+  query: string;
+  matches: SearchMatch[] | null;
+  next_cursor?: string;
+  size: number;
+  mod_time?: string;
 }
 
 export type OnExistingPolicy = "verify" | "overwrite" | "skip";

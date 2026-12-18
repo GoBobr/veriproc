@@ -738,6 +738,62 @@ func TestRouter_TreeAndPreview(t *testing.T) {
 	}
 }
 
+func TestRouter_RunSearchAndPreviewOffset(t *testing.T) {
+	gw, _ := newTestGateway(t, &fakeUpstream{})
+	wr := gw.cfg.Instances[0].AllowedRoots[0]
+	runDir := filepath.Join(wr, "run-search")
+	if err := mkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := "first needle\nsecond line\nthird needle\n"
+	if err := writeFile(filepath.Join(runDir, "app.log"), []byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	fake := gw.instances["vp1"].client.(*fakeUpstream)
+	fake.taskRuns = map[string][]map[string]any{
+		"TASK-S": {{"run_id": "RID-S", "retry_index": float64(0), "working_root": runDir}},
+	}
+	rt := gw.Router(nil)
+
+	rr := httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/tasks/TASK-S/runs/0/search?path=app.log&q=NEEDLE", "viewertok", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("search = %d body=%s", rr.Code, rr.Body.String())
+	}
+	var res SearchResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 2 || !strings.Contains(res.Matches[0].Text, "first needle") {
+		t.Fatalf("search result = %+v", res)
+	}
+
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/tasks/TASK-S/runs/0/search?path=app.log&q=", "viewertok", nil))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("empty query status = %d, want 400", rr.Code)
+	}
+
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/tasks/TASK-S/runs/0/search?path=../escape&q=needle", "viewertok", nil))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("escaping search status = %d, want 400", rr.Code)
+	}
+
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/tasks/TASK-S/runs/0/file?path=app.log&offset=6&limit=6", "viewertok", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("offset preview = %d body=%s", rr.Code, rr.Body.String())
+	}
+	var prev PreviewResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &prev); err != nil {
+		t.Fatal(err)
+	}
+	if prev.Offset != 6 || prev.Content != "needle" {
+		t.Fatalf("offset preview = %+v, want offset 6 content needle", prev)
+	}
+}
+
 func TestRouter_ListStationRuns(t *testing.T) {
 	fake := &fakeUpstream{
 		runs: map[string]map[string]any{

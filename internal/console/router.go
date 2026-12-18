@@ -46,6 +46,7 @@ func (g *Gateway) Router(webapp fs.FS) http.Handler {
 	api.HandleFunc("GET /api/console/instances/{instance_id}/tasks/{task_id}/runs", g.handleTaskRuns)
 	api.HandleFunc("GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/tree", g.handleRunTree)
 	api.HandleFunc("GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/file", g.handleRunFile)
+	api.HandleFunc("GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/search", g.handleRunSearch)
 	api.HandleFunc("GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/image", g.handleRunImage)
 	api.HandleFunc("GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/artifacts", g.handleRunArtifacts)
 	api.HandleFunc("POST /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/republish", g.handleRepublishRun)

@@ -113,7 +113,7 @@ ordering policy for non-empty task occupants.
 - **THEN** the ordering MUST be deterministic and current/actionable work MUST precede ephemeral completed
   history: tasks with running runs, queued or accepted tasks including task-only accepted tasks, failed or
   cancelled tasks still visible, completed tasks within the visibility timeout, then empty slots
-- **AND** task occupants within each status group MUST be ordered by task ID ascending
+- **AND** task occupants within each status group MUST be ordered by task ID descending
 - **AND** this ordering MUST be applied before visible-slot truncation so accepted task-only occupancy and
   actionable failures are not hidden behind completed history
 
@@ -170,6 +170,12 @@ ordering policy for non-empty task occupants.
   `cnt_fail` MUST count runs or tasks reaching failed or cancelled terminal state during the interval
 - **AND** the implementation MUST document whether counters are task-based or run-based, with run-based
   counting preferred
+
+#### Scenario: Default grouped order is descending
+
+- **GIVEN** `ui.task_order` is omitted or set to `status_grouped`
+- **WHEN** task occupants are ordered within each status group
+- **THEN** task IDs MUST appear in descending order while the status-group precedence remains unchanged
 
 ### Requirement: Completed Interval Toggle
 
@@ -313,6 +319,13 @@ The working-root browser SHALL allow browsing only inside the selected run worki
   hint such as text, log, binary, directory, or unknown
 - **AND** it SHOULD start at the working-root top level and make common folders such as `input`, `output`,
   and `logs` easy to reach
+
+#### Scenario: Escaping symlink target is visible but not followed
+
+- **GIVEN** a listed entry is a symlink whose target is outside the selected working root
+- **WHEN** the entry is displayed or selected
+- **THEN** the browser MUST show the symlink target and indicate that it escapes the working root
+- **AND** the browser MUST NOT follow or navigate to that target
 
 ### Requirement: Quick-View Pane
 
@@ -1516,3 +1529,86 @@ Operators SHALL be offered repeat-publication for eligible runs; viewers MUST NO
 - **GIVEN** an operator repeat-publication request addressed by `task_id` and `retry_index`
 - **WHEN** the gateway handles it
 - **THEN** it resolves the upstream run, relays the operation, and writes an audit record containing the outcome
+
+### Requirement: Instance Card Alignment
+
+Dashboard instance cards SHALL align to the left of their grid tracks with consistent 10px outer and inter-card spacing.
+
+#### Scenario: Cards align left
+
+- **GIVEN** the dashboard displays one or more instance cards
+- **WHEN** a row has unused horizontal space
+- **THEN** each card MUST remain aligned to the left edge of its grid track rather than being centered
+- **AND** the grid MUST retain approximately 10px of outer spacing and spacing between cards
+
+### Requirement: Downstream Push Menu
+
+The task-box menu SHALL offer one push action per configured downstream station, with force selection available only in the push dialog.
+
+#### Scenario: Force is selected in the dialog
+
+- **GIVEN** an operator opens a task-box context menu with downstream stations
+- **WHEN** the menu is displayed and a downstream push is selected
+- **THEN** the menu MUST show one “Push to <station>” action per downstream station and MUST NOT show a separate force action
+- **AND** the resulting dialog MUST retain the force checkbox
+
+### Requirement: Binary File Metadata
+
+The quick-view pane SHALL show the size and best-available date for a selected binary regular file.
+
+#### Scenario: Binary metadata is available
+
+- **GIVEN** a selected regular file is identified as binary
+- **WHEN** the quick-view pane displays its metadata
+- **THEN** it MUST show the file size in bytes
+- **AND** it MUST show creation time when the filesystem provides it, otherwise modification time, identifying the date shown
+
+### Requirement: Whole-File Log Search
+
+The console SHALL provide dynamic, paginated search across the complete contents of a selected text or log file.
+
+#### Scenario: Search shows matching lines
+
+- **GIVEN** a text or log file is selected and the user enters a non-empty search query
+- **WHEN** search results are displayed
+- **THEN** the console MUST search the complete file using a case-insensitive literal substring match, show only matching lines, and highlight each query match
+- **AND** results MUST be paginated when more matching lines exist than fit in one result page
+- **AND** changing the query MUST replace the prior results with results for the new query
+
+#### Scenario: Search is constrained to the working root
+
+- **GIVEN** a search request targets a file path
+- **WHEN** the gateway resolves the path
+- **THEN** it MUST enforce the same working-root containment as file preview
+- **AND** it MUST NOT search through a symlink that escapes the working root
+
+#### Scenario: Search result pages are bounded
+
+- **GIVEN** a search has more matching lines than fit in one response
+- **WHEN** a result page is returned
+- **THEN** it MUST contain no more than 100 matching lines and MUST respect the configured preview byte limit
+- **AND** a matching line that exceeds the remaining byte budget MUST be visibly marked as truncated
+- **AND** the continuation MUST advance past the complete source line
+
+### Requirement: Directional Preview Expansion
+
+The quick-view pane SHALL allow the user to extend a bounded file preview in the direction appropriate to its current mode.
+
+#### Scenario: Load more in head mode
+
+- **GIVEN** the preview is in head mode and later file content remains
+- **WHEN** the user activates load more
+- **THEN** the pane MUST append the next bounded content window from the file
+
+#### Scenario: Load more in tail mode
+
+- **GIVEN** the preview is in tail mode and earlier file content remains
+- **WHEN** the user activates load more
+- **THEN** the pane MUST prepend the preceding bounded content window from the file
+
+#### Scenario: Preview windows remain bounded
+
+- **GIVEN** a file is larger than the configured maximum inline preview size
+- **WHEN** a preview window is requested or extended
+- **THEN** each request MUST remain bounded by the configured maximum inline preview size
+- **AND** the pane MUST indicate when no more content is available in the selected direction

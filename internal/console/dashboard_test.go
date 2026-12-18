@@ -120,6 +120,25 @@ func TestExpandStationRow_OrderingAndPadding(t *testing.T) {
 	}
 }
 
+func TestExpandStationRow_StatusGroupedTaskIDDescending(t *testing.T) {
+	now := time.Date(2026, 5, 28, 12, 0, 0, 0, time.UTC)
+	terminal := now.Add(-5 * time.Second)
+	summary := StationSummary{
+		StationID: "STA",
+		Slots: []SummarySlot{
+			{Kind: "running", TaskID: "t1", RetryIndex: 0, State: "running"},
+			{Kind: "running", TaskID: "t2", RetryIndex: 0, State: "running"},
+			{Kind: "queued", TaskID: "t3", RetryIndex: 0, State: "ready"},
+			{Kind: "queued", TaskID: "t4", State: "accepted", TaskOnly: true},
+			{Kind: "failed", TaskID: "t5", RetryIndex: 0, State: "failed", TerminalAt: &terminal},
+			{Kind: "completed", TaskID: "t6", RetryIndex: 0, State: "complete", TerminalAt: &terminal},
+			{Kind: "completed", TaskID: "t7", RetryIndex: 0, State: "complete", TerminalAt: &terminal},
+		},
+	}
+	row := ExpandStationRow(summary, nil, "vp1", 12, 30*time.Second, now, false, now.Add(-time.Hour))
+	requireTaskIDs(t, row, []string{"t2", "t1", "t4", "t3", "t5", "t7", "t6"})
+}
+
 func TestExpandStationRow_CompletedAgesOut(t *testing.T) {
 	now := time.Date(2026, 5, 28, 12, 0, 0, 0, time.UTC)
 	summary := StationSummary{

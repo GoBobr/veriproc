@@ -8,6 +8,7 @@ import type {
   RepublishRequest,
   RepublishResponse,
   RunArtifactsResponse,
+  SearchResponse,
   StationConfigResponse,
   StationRunsResponse,
   SystemInfo,
@@ -245,14 +246,31 @@ export class ConsoleClient {
     taskID: string,
     retryIndex: number,
     path: string,
-    opts?: { mode?: "head" | "tail"; limit?: number }
+    opts?: { mode?: "head" | "tail"; limit?: number; offset?: number }
   ) => {
     const params = new URLSearchParams({ path });
     if (opts?.mode) params.set("mode", opts.mode);
     if (opts?.limit) params.set("limit", String(opts.limit));
+    if (opts?.offset !== undefined) params.set("offset", String(opts.offset));
     return this.send<PreviewResponse>(
       "GET",
       `/api/console/instances/${enc(instanceID)}/tasks/${enc(taskID)}/runs/${retryIndex}/file?${params}`
+    );
+  };
+
+  searchFile = (
+    instanceID: string,
+    taskID: string,
+    retryIndex: number,
+    path: string,
+    query: string,
+    cursor?: string
+  ) => {
+    const params = new URLSearchParams({ path, q: query });
+    if (cursor) params.set("cursor", cursor);
+    return this.send<SearchResponse>(
+      "GET",
+      `/api/console/instances/${enc(instanceID)}/tasks/${enc(taskID)}/runs/${retryIndex}/search?${params}`
     );
   };
 

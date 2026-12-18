@@ -7,8 +7,6 @@ interface Props {
   taskID: string;
   /** The downstream station to submit to (determined from station config). */
   targetStationID: string;
-  /** Pre-set the force flag (true for the "force" variant). */
-  defaultForce?: boolean;
   onClose: () => void;
   onSubmit: (stationID: string, body: { start: string; end: string; force: boolean }) => Promise<void>;
 }
@@ -16,12 +14,12 @@ interface Props {
 // PushDownstreamDialog submits the same processing window to a known downstream
 // station. The target station is determined from the source station's definition;
 // the operator only confirms and optionally enables force.
-export function PushDownstreamDialog({ instanceID, taskID, targetStationID, defaultForce, onClose, onSubmit }: Props) {
+export function PushDownstreamDialog({ instanceID, taskID, targetStationID, onClose, onSubmit }: Props) {
   const { client } = useAuth();
   const [fetchErr, setFetchErr] = useState("");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
-  const [force, setForce] = useState(!!defaultForce);
+  const [force, setForce] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 

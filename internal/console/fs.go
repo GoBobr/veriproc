@@ -1,12 +1,17 @@
 package console
 
 import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -27,12 +32,14 @@ const (
 // TreeEntry describes one filesystem entry returned by the working-root
 // browser.
 type TreeEntry struct {
-	Name    string    `json:"name"`
-	Path    string    `json:"path"`
-	IsDir   bool      `json:"is_dir"`
-	Size    int64     `json:"size"`
-	ModTime time.Time `json:"mod_time"`
-	Kind    FileKind  `json:"kind"`
+	Name           string    `json:"name"`
+	Path           string    `json:"path"`
+	IsDir          bool      `json:"is_dir"`
+	Size           int64     `json:"size"`
+	ModTime        time.Time `json:"mod_time"`
+	Kind           FileKind  `json:"kind"`
+	SymlinkTarget  string    `json:"symlink_target,omitempty"`
+	SymlinkEscapes bool      `json:"symlink_escapes,omitempty"`
 }
 
 // TreeResponse is the directory-listing payload returned to the frontend.
@@ -44,32 +51,63 @@ type TreeResponse struct {
 
 // PreviewResponse is the file-preview payload returned to the frontend.
 type PreviewResponse struct {
-	WorkingRoot string   `json:"working_root"`
-	Path        string   `json:"path"`
-	Kind        FileKind `json:"kind"`
-	Size        int64    `json:"size"`
-	Offset      int64    `json:"offset"`
-	Mode        string   `json:"mode,omitempty"`
-	Truncated   bool     `json:"truncated"`
-	Bytes       int      `json:"bytes_returned"`
-	Content     string   `json:"content,omitempty"`
-	Reason      string   `json:"reason,omitempty"`
+	WorkingRoot string     `json:"working_root"`
+	Path        string     `json:"path"`
+	Kind        FileKind   `json:"kind"`
+	Size        int64      `json:"size"`
+	ModTime     time.Time  `json:"mod_time"`
+	CreatedAt   *time.Time `json:"created_at,omitempty"`
+	Offset      int64      `json:"offset"`
+	Mode        string     `json:"mode,omitempty"`
+	Truncated   bool       `json:"truncated"`
+	Bytes       int        `json:"bytes_returned"`
+	Content     string     `json:"content,omitempty"`
+	Reason      string     `json:"reason,omitempty"`
+}
+
+// SearchMaxLines is the maximum number of matching lines returned in one
+// whole-file search response.
+const SearchMaxLines = 100
+
+// SearchMatch is one matching line returned by SearchFile.
+type SearchMatch struct {
+	LineNumber int64  `json:"line_number"`
+	Text       string `json:"text"`
+	Truncated  bool   `json:"truncated,omitempty"`
+}
+
+// SearchResponse is a bounded page of whole-file search results.
+type SearchResponse struct {
+	WorkingRoot string        `json:"working_root"`
+	Path        string        `json:"path"`
+	Query       string        `json:"query"`
+	Matches     []SearchMatch `json:"matches"`
+	NextCursor  string        `json:"next_cursor,omitempty"`
+	Size        int64         `json:"size"`
+	ModTime     time.Time     `json:"mod_time"`
 }
 
 // PreviewOptions controls how PreviewFile reads a file window.
 type PreviewOptions struct {
 	MaxBytes int64
 	Mode     string // "head" (default) or "tail"
+	// Offset, when non-nil, requests a forward byte window starting at that
+	// position instead of the default head start or tail window.
+	Offset *int64
 }
 
 // Errors returned by the filesystem layer.
 var (
-	ErrPathEscape  = errors.New("console: path escapes working root")
-	ErrSymlinkEsc  = errors.New("console: symlink escapes working root")
-	ErrNotAllowed  = errors.New("console: working root outside allowed bases")
-	ErrNotFoundFS  = errors.New("console: not found")
-	ErrIsDirectory = errors.New("console: target is a directory")
-	ErrTooLarge    = errors.New("console: file exceeds preview limit")
+	ErrPathEscape    = errors.New("console: path escapes working root")
+	ErrSymlinkEsc    = errors.New("console: symlink escapes working root")
+	ErrNotAllowed    = errors.New("console: working root outside allowed bases")
+	ErrNotFoundFS    = errors.New("console: not found")
+	ErrIsDirectory   = errors.New("console: target is a directory")
+	ErrTooLarge      = errors.New("console: file exceeds preview limit")
+	ErrInvalidQuery  = errors.New("console: search query is required")
+	ErrInvalidCursor = errors.New("console: invalid search cursor")
+	ErrFileChanged   = errors.New("console: file changed during search")
+	ErrNotText       = errors.New("console: file is not text")
 )
 
 // ValidateWorkingRoot ensures the supplied absolute path lies within one of
@@ -120,16 +158,78 @@ func resolveInsideRoot(root, rel string) (string, error) {
 	if cleaned != root && !strings.HasPrefix(cleaned, ensureTrailingSep(root)) {
 		return "", ErrPathEscape
 	}
-	// Symlink resolution: walk EvalSymlinks and make sure the result is still
-	// rooted under root. EvalSymlinks fails on non-existent paths, so fall
-	// back to the lexical check for missing files (handled by caller).
-	if real, err := filepath.EvalSymlinks(cleaned); err == nil {
-		real = filepath.Clean(real)
-		if real != root && !strings.HasPrefix(real, ensureTrailingSep(root)) {
-			return "", ErrSymlinkEsc
-		}
+	// Symlink resolution: verify every symlink component stays rooted under
+	// root. Unlike filepath.EvalSymlinks, this still detects an escaping link
+	// when its target is missing or inaccessible (for example a host path not
+	// mounted in the console container): the listed entry must still be
+	// reported as escaping rather than falling through to a preview 404.
+	if err := checkSymlinksInsideRoot(root, cleaned, 0); err != nil {
+		return "", err
 	}
 	return cleaned, nil
+}
+
+// checkSymlinksInsideRoot walks abs component by component and returns
+// ErrSymlinkEsc when any symlink resolves outside root. Missing components
+// are not an escape: the lexical containment check in resolveInsideRoot has
+// already accepted the path.
+func checkSymlinksInsideRoot(root, abs string, depth int) error {
+	if depth > 40 {
+		return ErrSymlinkEsc
+	}
+	root = filepath.Clean(root)
+	abs = filepath.Clean(abs)
+	if abs == root {
+		return nil
+	}
+	rel, err := filepath.Rel(root, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return ErrPathEscape
+	}
+	parts := strings.Split(rel, string(os.PathSeparator))
+	cur := root
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, lerr := os.Lstat(cur)
+		if lerr != nil {
+			// Missing or inaccessible component cannot be resolved further;
+			// lexical containment already holds and os.Stat will report the
+			// precise error to the caller.
+			return nil
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		link, rerr := os.Readlink(cur)
+		if rerr != nil {
+			return nil
+		}
+		var next string
+		if filepath.IsAbs(link) {
+			next = filepath.Clean(link)
+		} else {
+			next = filepath.Clean(filepath.Join(filepath.Dir(cur), link))
+		}
+		if next != root && !strings.HasPrefix(next, ensureTrailingSep(root)) {
+			return ErrSymlinkEsc
+		}
+		candidate := next
+		if rest := parts[i+1:]; len(rest) > 0 {
+			candidate = filepath.Join(append([]string{next}, rest...)...)
+		}
+		candidate = filepath.Clean(candidate)
+		if candidate != root && !strings.HasPrefix(candidate, ensureTrailingSep(root)) {
+			return ErrSymlinkEsc
+		}
+		if candidate == abs {
+			return ErrSymlinkEsc
+		}
+		return checkSymlinksInsideRoot(root, candidate, depth+1)
+	}
+	return nil
 }
 
 // ListTree returns one directory listing scoped inside workingRoot.
@@ -173,6 +273,24 @@ func ListTree(workingRoot, rel string) (*TreeResponse, error) {
 			Size:    fi.Size(),
 			ModTime: fi.ModTime(),
 			Kind:    classifyEntry(de, fi),
+		}
+		if entry.Kind == KindSymlink {
+			absChild := filepath.Join(target, de.Name())
+			if link, lerr := os.Readlink(absChild); lerr == nil {
+				entry.SymlinkTarget = link
+			}
+			// Never follow a symlink that escapes the working root. For a
+			// contained link, expose the resolved target metadata so the
+			// browser can still display its kind and navigate directories.
+			if _, rerr := resolveInsideRoot(workingRoot, childRel); errors.Is(rerr, ErrSymlinkEsc) || errors.Is(rerr, ErrPathEscape) {
+				entry.SymlinkEscapes = true
+			} else if rerr == nil {
+				if tfi, serr := os.Stat(absChild); serr == nil {
+					entry.IsDir = tfi.IsDir()
+					entry.Size = tfi.Size()
+					entry.ModTime = tfi.ModTime()
+				}
+			}
 		}
 		out.Entries = append(out.Entries, entry)
 	}
@@ -226,11 +344,6 @@ func PreviewFileWithOptions(workingRoot, rel string, opts PreviewOptions) (*Prev
 	if info.IsDir() {
 		return nil, ErrIsDirectory
 	}
-	f, err := os.Open(target)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
 	limit := opts.MaxBytes
 	if limit <= 0 {
 		limit = 1 << 20
@@ -242,9 +355,38 @@ func PreviewFileWithOptions(workingRoot, rel string, opts PreviewOptions) (*Prev
 	if mode != "tail" {
 		mode = "head"
 	}
+	if opts.Offset != nil && *opts.Offset < 0 {
+		return nil, fmt.Errorf("console: negative preview offset")
+	}
+	if reason := skipPreviewReadReason(target, info); reason != "" {
+		modTime, createdAt := fileMetadata(target, info)
+		return &PreviewResponse{
+			WorkingRoot: workingRoot,
+			Path:        rel,
+			Kind:        KindBinary,
+			Size:        info.Size(),
+			ModTime:     modTime,
+			CreatedAt:   createdAt,
+			Offset:      0,
+			Mode:        mode,
+			Truncated:   false,
+			Bytes:       0,
+			Reason:      reason,
+		}, nil
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
 	offset := int64(0)
 	readLimit := limit + 1
-	if mode == "tail" {
+	if opts.Offset != nil {
+		offset = *opts.Offset
+		if offset > info.Size() {
+			offset = info.Size()
+		}
+	} else if mode == "tail" {
 		readLimit = limit
 		if info.Size() > limit {
 			offset = info.Size() - limit
@@ -261,17 +403,20 @@ func PreviewFileWithOptions(workingRoot, rel string, opts PreviewOptions) (*Prev
 		return nil, err
 	}
 	truncated := offset > 0 || int64(n) > limit
-	if truncated {
+	if truncated && int64(n) > limit {
 		n = int(limit)
 	}
 	data := buf[:n]
 	if offset > 0 {
 		data, offset = trimLeadingPartialUTF8(data, offset)
 	}
+	if mode == "head" && offset+int64(len(data)) < info.Size() && len(data) > 0 {
+		data = trimTrailingPartialUTF8(data)
+	}
 	bytesReturned := len(data)
-	kind := KindUnknown
+	modTime, createdAt := fileMetadata(target, info)
 	if isText(data) {
-		kind = KindText
+		kind := KindText
 		if strings.EqualFold(filepath.Ext(target), ".log") {
 			kind = KindLog
 		}
@@ -280,6 +425,8 @@ func PreviewFileWithOptions(workingRoot, rel string, opts PreviewOptions) (*Prev
 			Path:        rel,
 			Kind:        kind,
 			Size:        info.Size(),
+			ModTime:     modTime,
+			CreatedAt:   createdAt,
 			Offset:      offset,
 			Mode:        mode,
 			Truncated:   truncated,
@@ -292,12 +439,76 @@ func PreviewFileWithOptions(workingRoot, rel string, opts PreviewOptions) (*Prev
 		Path:        rel,
 		Kind:        KindBinary,
 		Size:        info.Size(),
+		ModTime:     modTime,
+		CreatedAt:   createdAt,
 		Offset:      offset,
 		Mode:        mode,
 		Truncated:   truncated,
 		Bytes:       bytesReturned,
 		Reason:      "binary content; preview not rendered",
 	}, nil
+}
+
+// maxPreviewSniffBytes bounds content sniffing for files with an unknown
+// extension. Files larger than this are reported as binary metadata only.
+const maxPreviewSniffBytes = int64(64 << 20)
+
+var knownBinaryExts = map[string]bool{
+	".tar": true, ".gz": true, ".tgz": true, ".bz2": true, ".xz": true,
+	".zip": true, ".7z": true, ".rar": true,
+	".h5": true, ".hdf": true, ".hdf5": true, ".he5": true, ".nc": true, ".nc4": true, ".ncf": true,
+	".bin": true, ".dat": true, ".so": true, ".a": true, ".o": true, ".obj": true,
+	".exe": true, ".dll": true, ".jar": true, ".class": true, ".pyc": true, ".pdf": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".bmp": true,
+	".tiff": true, ".tif": true, ".db": true, ".sqlite": true, ".sqlite3": true,
+	".parquet": true, ".xlsx": true, ".docx": true, ".pptx": true,
+	".mp4": true, ".mov": true, ".avi": true, ".wav": true, ".mp3": true,
+}
+
+var likelyTextExts = map[string]bool{
+	".log": true, ".txt": true, ".md": true, ".rst": true,
+	".json": true, ".yaml": true, ".yml": true, ".toml": true, ".ini": true,
+	".csv": true, ".tsv": true, ".xml": true, ".html": true, ".htm": true,
+	".css": true, ".js": true, ".ts": true, ".sh": true, ".py": true, ".go": true,
+	".c": true, ".h": true, ".cpp": true, ".hpp": true, ".java": true, ".sql": true,
+	".out": true, ".err": true, ".cfg": true, ".conf": true, ".tex": true, ".nml": true,
+	".job": true, ".batch": true,
+}
+
+// skipPreviewReadReason returns a non-empty reason when a file should be
+// reported as binary metadata without opening or reading it. This avoids any
+// I/O on large archives/data products such as multi-gigabyte CDM tar files.
+func skipPreviewReadReason(path string, info os.FileInfo) string {
+	ext := strings.ToLower(filepath.Ext(path))
+	if knownBinaryExts[ext] {
+		return "binary file; preview not rendered"
+	}
+	if info.Size() > maxPreviewSniffBytes && !likelyTextExts[ext] {
+		return "large non-text file; preview not rendered"
+	}
+	return ""
+}
+
+// fileMetadata returns the portable modification time and, when the platform
+// exposes it, the filesystem creation time.
+func fileMetadata(path string, info os.FileInfo) (time.Time, *time.Time) {
+	mod := info.ModTime()
+	if created, ok := fileCreationTime(path, info); ok && !created.IsZero() {
+		return mod, &created
+	}
+	return mod, nil
+}
+
+func trimTrailingPartialUTF8(data []byte) []byte {
+	if utf8.Valid(data) {
+		return data
+	}
+	for i := 1; i < utf8.UTFMax && i < len(data); i++ {
+		if utf8.Valid(data[:len(data)-i]) {
+			return data[:len(data)-i]
+		}
+	}
+	return data
 }
 
 func trimLeadingPartialUTF8(data []byte, offset int64) ([]byte, int64) {
@@ -310,6 +521,201 @@ func trimLeadingPartialUTF8(data []byte, offset int64) ([]byte, int64) {
 		}
 	}
 	return data, offset
+}
+
+type searchCursor struct {
+	Offset  int64
+	Line    int64
+	Size    int64
+	ModNano int64
+}
+
+func encodeSearchCursor(c searchCursor) string {
+	raw := fmt.Sprintf("%d,%d,%d,%d", c.Offset, c.Line, c.Size, c.ModNano)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeSearchCursor(cursor string) (searchCursor, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return searchCursor{}, ErrInvalidCursor
+	}
+	parts := strings.Split(string(raw), ",")
+	if len(parts) != 4 {
+		return searchCursor{}, ErrInvalidCursor
+	}
+	vals := make([]int64, 4)
+	for i, part := range parts {
+		v, err := strconv.ParseInt(part, 10, 64)
+		if err != nil {
+			return searchCursor{}, ErrInvalidCursor
+		}
+		vals[i] = v
+	}
+	return searchCursor{Offset: vals[0], Line: vals[1], Size: vals[2], ModNano: vals[3]}, nil
+}
+
+// SearchFile searches the complete contents of a text/log file for a
+// case-insensitive literal substring. Results are returned in bounded pages;
+// the cursor advances past a complete source line so continuation cannot
+// repeat a truncated line.
+func SearchFile(ctx context.Context, workingRoot, rel, query, cursor string, maxBytes int64) (*SearchResponse, error) {
+	if strings.TrimSpace(query) == "" {
+		return nil, ErrInvalidQuery
+	}
+	target, err := resolveInsideRoot(workingRoot, rel)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFoundFS
+		}
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, ErrIsDirectory
+	}
+	if maxBytes <= 0 {
+		maxBytes = 1 << 20
+	}
+	startOffset := int64(0)
+	startLine := int64(1)
+	if cursor != "" {
+		c, err := decodeSearchCursor(cursor)
+		if err != nil {
+			return nil, err
+		}
+		if c.Size != info.Size() || c.ModNano != info.ModTime().UnixNano() {
+			return nil, ErrFileChanged
+		}
+		if c.Offset < 0 || c.Offset > info.Size() || c.Line < 1 {
+			return nil, ErrInvalidCursor
+		}
+		startOffset, startLine = c.Offset, c.Line
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	probe := make([]byte, 512)
+	nProbe, _ := f.ReadAt(probe, 0)
+	if bytes.IndexByte(probe[:nProbe], 0) >= 0 {
+		return nil, ErrNotText
+	}
+	if startOffset > 0 {
+		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
+	reader := bufio.NewReaderSize(f, 64*1024)
+	qLower := strings.ToLower(query)
+	keepLen := len(query)*4 + 8
+	matches := make([]SearchMatch, 0)
+	var usedBytes int64
+	offset := startOffset
+	lineNo := startLine
+	var nextCursor string
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, perr := reader.Peek(1); perr == io.EOF {
+			break
+		} else if perr != nil {
+			return nil, perr
+		}
+		var display []byte
+		displayTruncated := false
+		matched := false
+		tail := ""
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			chunk, rerr := reader.ReadSlice('\n')
+			if len(chunk) > 0 {
+				offset += int64(len(chunk))
+				content := chunk
+				hasNL := content[len(content)-1] == '\n'
+				if hasNL {
+					content = content[:len(content)-1]
+					if len(content) > 0 && content[len(content)-1] == '\r' {
+						content = content[:len(content)-1]
+					}
+				}
+				if !matched {
+					comb := tail + string(content)
+					if strings.Contains(strings.ToLower(comb), qLower) {
+						matched = true
+					}
+					if len(comb) > keepLen {
+						tail = comb[len(comb)-keepLen:]
+					} else {
+						tail = comb
+					}
+				}
+				remaining := maxBytes - usedBytes
+				if int64(len(display)) < remaining {
+					space := int(remaining - int64(len(display)))
+					if len(content) <= space {
+						display = append(display, content...)
+					} else {
+						display = append(display, content[:space]...)
+						displayTruncated = true
+					}
+				} else if len(content) > 0 {
+					displayTruncated = true
+				}
+				if hasNL {
+					break
+				}
+			}
+			if rerr == bufio.ErrBufferFull {
+				continue
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				return nil, rerr
+			}
+		}
+		if matched {
+			text := string(display)
+			matches = append(matches, SearchMatch{
+				LineNumber: lineNo,
+				Text:       text,
+				Truncated:  displayTruncated,
+			})
+			usedBytes += int64(len(text))
+		}
+		lineNo++
+		if matched && (len(matches) >= SearchMaxLines || usedBytes >= maxBytes) {
+			if _, perr := reader.Peek(1); perr == nil {
+				nextCursor = encodeSearchCursor(searchCursor{
+					Offset:  offset,
+					Line:    lineNo,
+					Size:    info.Size(),
+					ModNano: info.ModTime().UnixNano(),
+				})
+			} else if perr != io.EOF {
+				return nil, perr
+			}
+			break
+		}
+	}
+	return &SearchResponse{
+		WorkingRoot: workingRoot,
+		Path:        rel,
+		Query:       query,
+		Matches:     matches,
+		NextCursor:  nextCursor,
+		Size:        info.Size(),
+		ModTime:     info.ModTime(),
+	}, nil
 }
 
 // isText returns true when buf appears to be valid UTF-8 text without binary

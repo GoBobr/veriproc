@@ -38,7 +38,7 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
   const { session, client } = useAuth();
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [showSubmit, setShowSubmit] = useState(false);
-  const [pushTask, setPushTask] = useState<{ taskID: string; targetStationID: string; force: boolean } | null>(null);
+  const [pushTask, setPushTask] = useState<{ taskID: string; targetStationID: string } | null>(null);
   const [deleteTaskID, setDeleteTaskID] = useState<string | null>(null);
   const isOperator = session?.role === "operator";
   // The server may send null for a collection; normalize once so every use
@@ -161,11 +161,7 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
         const tid = slot.task_id!;
         items.push({
           label: `Push to ${targetID}`,
-          onClick: () => setPushTask({ taskID: tid, targetStationID: targetID, force: false }),
-        });
-        items.push({
-          label: `Push to ${targetID} (force)`,
-          onClick: () => setPushTask({ taskID: tid, targetStationID: targetID, force: true }),
+          onClick: () => setPushTask({ taskID: tid, targetStationID: targetID }),
         });
       }
     }
@@ -245,7 +241,6 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
           instanceID={instanceID}
           taskID={pushTask.taskID}
           targetStationID={pushTask.targetStationID}
-          defaultForce={pushTask.force}
           onClose={() => setPushTask(null)}
           onSubmit={async (stationID, body) => {
             await client.submitTask(instanceID, stationID, body);

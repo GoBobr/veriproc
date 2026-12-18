@@ -204,6 +204,41 @@ describe("StationRow", () => {
     expect(open).toHaveBeenCalledWith("#/instances/inst/tasks/r0-no-internal-id/runs/0", "_blank");
   });
 
+  it("offers one push action per downstream station and keeps force only in the dialog", async () => {
+    globalThis.fetch = vi.fn(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            task_id: "t-1",
+            start: "2026-10-22T10:00:00Z",
+            end: "2026-10-22T10:15:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      )
+    ) as unknown as typeof fetch;
+    const downstreamRow: DashboardStationRow = {
+      ...row(),
+      downstream: ["st-b", "st-c"],
+    };
+    render(wrap("operator", <StationRow instanceID="inst" row={downstreamRow} onChanged={() => {}} />));
+    const slots = document.querySelectorAll(".slot");
+    fireEvent.contextMenu(slots[0]);
+    expect(screen.getByText("Push to st-b")).toBeInTheDocument();
+    expect(screen.getByText("Push to st-c")).toBeInTheDocument();
+    expect(screen.queryByText(/Push to st-b \(force\)/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Push to st-c \(force\)/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/force/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("Push to st-b"));
+    await waitFor(() =>
+      expect(screen.getByText(/force \(ignore idempotency\)/)).toBeInTheDocument()
+    );
+    const checkbox = screen.getByText(/force \(ignore idempotency\)/).querySelector("input") as HTMLInputElement;
+    expect(checkbox.type).toBe("checkbox");
+    expect(checkbox.checked).toBe(false);
+  });
+
   it("slot menu offers Delete task… on running and terminal slots, opening the dialog", async () => {
     globalThis.fetch = vi.fn(() =>
       Promise.resolve(

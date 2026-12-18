@@ -125,7 +125,7 @@ there is no per-instance or per-station override. It accepts:
 
 - **`status_grouped` (default)** — current/actionable work first: running,
   queued/accepted (including accepted task-only occupants), failed/cancelled,
-  then completed history, with task ID ascending inside each group.
+  then completed history, with task ID descending inside each group.
 - **`task_id`** — all visible task occupants by task ID ascending, regardless
   of status. A task keeps its position when its status changes.
 - **`created_at`** — all visible task occupants by the owning task's creation
@@ -140,6 +140,10 @@ visibility/interval handling, latest-run-per-task deduplication, and
 post-ordering truncation with task-only occupant handling are identical. Empty
 slots follow all non-empty occupants, and the overflow badge continues to
 count visible task occupants beyond the configured slot count.
+
+**Dashboard layout.** Instance cards are aligned to the left edge of their grid
+tracks with a 10px outer gutter and 10px spacing between cards; each card keeps
+its configured maximum width and never centers itself in an unused track.
 
 ## 10.4 Security notes
 
@@ -264,6 +268,8 @@ as an upstream `409` — are reported as *skipped*, not failures. One audit entr
 
 Right-clicking a **task box** additionally offers **Delete task…** for every non-empty
 box regardless of run state. It opens the delete confirmation dialog (see §10.7).
+Each configured downstream station appears once as **Push to <station>**; the
+optional force flag is chosen only inside the downstream push dialog.
 A failed box without a run uses **Hide from view** through the task-only
 acknowledgment endpoint, which uses console-local identity and never fabricates
 a run retry index:
@@ -452,6 +458,43 @@ The task detail page header offers, next to **cancel**:
 Both are available in any run state; non-terminal targets are cancelled first by the
 relay, exactly as the CLI `veriproc task delete` / `run delete` behaviour and the
 confirmation preview describe.
+
+### Working-root browser and log viewer
+
+The task page browses the selected run's working root. Path resolution remains confined
+to the working root; a symlink that points outside it is listed with its literal target
+and an outside-working-root marker, is not navigated, and file preview or search requests
+for it are rejected.
+
+Non-text binary files show the reason preview was skipped, the byte size, and the best
+available date: filesystem creation time when the platform provides it, otherwise the
+modification time, labeled accordingly. Known binary/archive extensions and very large
+files with non-text extensions are reported from metadata only without reading their
+contents.
+
+Text and log previews fetch a bounded head or tail window. **Load more** extends the
+current preview toward the end of the file in head mode and toward the start in tail
+mode; each request stays bounded by `ui.preview_max_bytes`, and an end-of-file or
+start-of-file marker appears when no more content exists in that direction.
+
+The log search box performs dynamic, whole-file search for a case-insensitive literal
+substring. When a query is present, only matching lines (with line numbers and
+highlighted matches) are shown, and additional result pages are loaded on demand. The
+inline **×** button clears the query and restores the normal preview.
+Responses are bounded to at most 100 matching lines and `ui.preview_max_bytes`; an
+oversized matching line is marked truncated and pagination advances past its complete
+source line.
+
+The gateway endpoints are:
+
+```
+GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/tree?path=...
+GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/file?path=...&mode=head|tail&offset=...
+GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/search?path=...&q=...&cursor=...
+```
+
+Search rejects an escaping path and returns `409 file_changed` if a continuation cursor
+refers to a file whose size or modification time changed.
 
 ### Repeat publication
 
