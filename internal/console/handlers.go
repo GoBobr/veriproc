@@ -1027,10 +1027,20 @@ func (g *Gateway) handleRunFile(w http.ResponseWriter, r *http.Request) {
 		}
 		offset = &parsed
 	}
+	var around *int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("around")); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "around must be a non-negative integer")
+			return
+		}
+		around = &parsed
+	}
 	out, err := PreviewFileWithOptions(wr, rel, PreviewOptions{
 		MaxBytes: limit,
 		Mode:     r.URL.Query().Get("mode"),
 		Offset:   offset,
+		Around:   around,
 	})
 	if err != nil {
 		switch {
@@ -1066,10 +1076,16 @@ func (g *Gateway) handleRunSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "q query param required")
 		return
 	}
-	out, err := SearchFile(r.Context(), wr, rel, query, r.URL.Query().Get("cursor"), g.cfg.UI.PreviewMaxBytes)
+	out, err := SearchFileWithOptions(r.Context(), wr, rel, query, SearchOptions{
+		Cursor:    r.URL.Query().Get("cursor"),
+		Direction: r.URL.Query().Get("direction"),
+		MaxBytes:  g.cfg.UI.PreviewMaxBytes,
+	})
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidQuery):
+			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		case errors.Is(err, ErrInvalidDirection):
 			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		case errors.Is(err, ErrInvalidCursor):
 			writeErr(w, http.StatusBadRequest, "invalid_cursor", err.Error())

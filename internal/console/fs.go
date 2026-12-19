@@ -51,18 +51,19 @@ type TreeResponse struct {
 
 // PreviewResponse is the file-preview payload returned to the frontend.
 type PreviewResponse struct {
-	WorkingRoot string     `json:"working_root"`
-	Path        string     `json:"path"`
-	Kind        FileKind   `json:"kind"`
-	Size        int64      `json:"size"`
-	ModTime     time.Time  `json:"mod_time"`
-	CreatedAt   *time.Time `json:"created_at,omitempty"`
-	Offset      int64      `json:"offset"`
-	Mode        string     `json:"mode,omitempty"`
-	Truncated   bool       `json:"truncated"`
-	Bytes       int        `json:"bytes_returned"`
-	Content     string     `json:"content,omitempty"`
-	Reason      string     `json:"reason,omitempty"`
+	WorkingRoot  string     `json:"working_root"`
+	Path         string     `json:"path"`
+	Kind         FileKind   `json:"kind"`
+	Size         int64      `json:"size"`
+	ModTime      time.Time  `json:"mod_time"`
+	CreatedAt    *time.Time `json:"created_at,omitempty"`
+	Offset       int64      `json:"offset"`
+	Mode         string     `json:"mode,omitempty"`
+	Truncated    bool       `json:"truncated"`
+	Bytes        int        `json:"bytes_returned"`
+	Content      string     `json:"content,omitempty"`
+	Reason       string     `json:"reason,omitempty"`
+	AroundOffset *int64     `json:"around_offset,omitempty"`
 }
 
 // SearchMaxLines is the maximum number of matching lines returned in one
@@ -71,6 +72,7 @@ const SearchMaxLines = 100
 
 // SearchMatch is one matching line returned by SearchFile.
 type SearchMatch struct {
+	ByteOffset int64  `json:"byte_offset"`
 	LineNumber int64  `json:"line_number"`
 	Text       string `json:"text"`
 	Truncated  bool   `json:"truncated,omitempty"`
@@ -94,20 +96,31 @@ type PreviewOptions struct {
 	// Offset, when non-nil, requests a forward byte window starting at that
 	// position instead of the default head start or tail window.
 	Offset *int64
+	// Around, when non-nil, requests a bounded, line-aligned window around
+	// the byte offset of a matching line.
+	Around *int64
+}
+
+// SearchOptions controls whole-file search traversal and continuation.
+type SearchOptions struct {
+	Cursor    string
+	Direction string // "forward" (default) or "backward"
+	MaxBytes  int64
 }
 
 // Errors returned by the filesystem layer.
 var (
-	ErrPathEscape    = errors.New("console: path escapes working root")
-	ErrSymlinkEsc    = errors.New("console: symlink escapes working root")
-	ErrNotAllowed    = errors.New("console: working root outside allowed bases")
-	ErrNotFoundFS    = errors.New("console: not found")
-	ErrIsDirectory   = errors.New("console: target is a directory")
-	ErrTooLarge      = errors.New("console: file exceeds preview limit")
-	ErrInvalidQuery  = errors.New("console: search query is required")
-	ErrInvalidCursor = errors.New("console: invalid search cursor")
-	ErrFileChanged   = errors.New("console: file changed during search")
-	ErrNotText       = errors.New("console: file is not text")
+	ErrPathEscape       = errors.New("console: path escapes working root")
+	ErrSymlinkEsc       = errors.New("console: symlink escapes working root")
+	ErrNotAllowed       = errors.New("console: working root outside allowed bases")
+	ErrNotFoundFS       = errors.New("console: not found")
+	ErrIsDirectory      = errors.New("console: target is a directory")
+	ErrTooLarge         = errors.New("console: file exceeds preview limit")
+	ErrInvalidQuery     = errors.New("console: search query is required")
+	ErrInvalidCursor    = errors.New("console: invalid search cursor")
+	ErrInvalidDirection = errors.New("console: invalid search direction")
+	ErrFileChanged      = errors.New("console: file changed during search")
+	ErrNotText          = errors.New("console: file is not text")
 )
 
 // ValidateWorkingRoot ensures the supplied absolute path lies within one of
@@ -349,11 +362,18 @@ func PreviewFileWithOptions(workingRoot, rel string, opts PreviewOptions) (*Prev
 		limit = 1 << 20
 	}
 	mode := strings.TrimSpace(strings.ToLower(opts.Mode))
-	if mode == "" {
-		mode = "head"
-	}
-	if mode != "tail" {
-		mode = "head"
+	if opts.Around != nil {
+		mode = "around"
+		if *opts.Around < 0 {
+			return nil, fmt.Errorf("console: negative preview around offset")
+		}
+	} else {
+		if mode == "" {
+			mode = "head"
+		}
+		if mode != "tail" {
+			mode = "head"
+		}
 	}
 	if opts.Offset != nil && *opts.Offset < 0 {
 		return nil, fmt.Errorf("console: negative preview offset")
@@ -379,6 +399,9 @@ func PreviewFileWithOptions(workingRoot, rel string, opts PreviewOptions) (*Prev
 		return nil, err
 	}
 	defer f.Close()
+	if opts.Around != nil {
+		return previewAroundWindow(f, info, workingRoot, rel, target, limit, *opts.Around)
+	}
 	offset := int64(0)
 	readLimit := limit + 1
 	if opts.Offset != nil {
@@ -447,6 +470,127 @@ func PreviewFileWithOptions(workingRoot, rel string, opts PreviewOptions) (*Prev
 		Bytes:       bytesReturned,
 		Reason:      "binary content; preview not rendered",
 	}, nil
+}
+
+// previewAroundWindow returns a bounded, line-aligned window around around,
+// which is expected to be the byte offset of the start of a matching line.
+func previewAroundWindow(
+	f *os.File,
+	info os.FileInfo,
+	workingRoot, rel, target string,
+	limit, around int64,
+) (*PreviewResponse, error) {
+	if limit <= 0 {
+		limit = 1 << 20
+	}
+	size := info.Size()
+	if around < 0 {
+		return nil, fmt.Errorf("console: negative preview around offset")
+	}
+	if around > size {
+		around = size
+	}
+	start := around
+	if around > 0 {
+		budget := limit / 3
+		if budget > 0 {
+			prefixStart := around - budget
+			if prefixStart < 0 {
+				prefixStart = 0
+			}
+			prefix := make([]byte, around-prefixStart)
+			n, err := f.ReadAt(prefix, prefixStart)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return nil, err
+			}
+			prefix = prefix[:n]
+			if idx := bytes.IndexByte(prefix, '\n'); idx >= 0 {
+				start = prefixStart + int64(idx+1)
+			} else if prefixStart == 0 {
+				start = 0
+			}
+		}
+	}
+	readWindow := func(windowStart int64) ([]byte, bool, error) {
+		if windowStart > size {
+			windowStart = size
+		}
+		remaining := size - windowStart
+		if remaining < 0 {
+			remaining = 0
+		}
+		readLen := limit + 1
+		if remaining < readLen {
+			readLen = remaining
+		}
+		if readLen <= 0 {
+			return nil, windowStart > 0, nil
+		}
+		buf := make([]byte, readLen)
+		n, err := f.ReadAt(buf, windowStart)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, false, err
+		}
+		buf = buf[:n]
+		truncated := windowStart > 0 || int64(n) > limit
+		if int64(n) > limit {
+			buf = buf[:limit]
+		}
+		return buf, truncated, nil
+	}
+	data, truncated, err := readWindow(start)
+	if err != nil {
+		return nil, err
+	}
+	aroundOffset := around - start
+	if aroundOffset < 0 {
+		aroundOffset = 0
+	}
+	// If leading context consumed the window and cut the target line, retry
+	// from the matching line start so a target line that fits is complete.
+	if truncated && aroundOffset > 0 && bytes.IndexByte(data[aroundOffset:], '\n') < 0 {
+		start = around
+		data, truncated, err = readWindow(start)
+		if err != nil {
+			return nil, err
+		}
+		aroundOffset = 0
+	}
+	if truncated {
+		data = trimTrailingPartialUTF8(data)
+		if lastNL := bytes.LastIndexByte(data, '\n'); lastNL >= 0 && int64(lastNL) >= aroundOffset {
+			data = data[:lastNL+1]
+		}
+		truncated = start > 0 || start+int64(len(data)) < size
+	}
+	bytesReturned := len(data)
+	modTime, createdAt := fileMetadata(target, info)
+	response := &PreviewResponse{
+		WorkingRoot:  workingRoot,
+		Path:         rel,
+		Kind:         KindText,
+		Size:         size,
+		ModTime:      modTime,
+		CreatedAt:    createdAt,
+		Offset:       start,
+		Mode:         "around",
+		Truncated:    truncated,
+		Bytes:        bytesReturned,
+		Content:      string(data),
+		AroundOffset: &aroundOffset,
+	}
+	if isText(data) {
+		if strings.EqualFold(filepath.Ext(target), ".log") {
+			response.Kind = KindLog
+		}
+		return response, nil
+	}
+	response.Kind = KindBinary
+	response.Content = ""
+	response.Bytes = 0
+	response.AroundOffset = nil
+	response.Reason = "binary content; preview not rendered"
+	return response, nil
 }
 
 // maxPreviewSniffBytes bounds content sniffing for files with an unknown
@@ -524,14 +668,29 @@ func trimLeadingPartialUTF8(data []byte, offset int64) ([]byte, int64) {
 }
 
 type searchCursor struct {
-	Offset  int64
-	Line    int64
-	Size    int64
-	ModNano int64
+	Direction string
+	Offset    int64
+	Line      int64
+	Size      int64
+	ModNano   int64
+}
+
+func normalizeSearchDirection(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "forward":
+		return "forward", nil
+	case "backward":
+		return "backward", nil
+	default:
+		return "", ErrInvalidDirection
+	}
 }
 
 func encodeSearchCursor(c searchCursor) string {
-	raw := fmt.Sprintf("%d,%d,%d,%d", c.Offset, c.Line, c.Size, c.ModNano)
+	if c.Direction == "" {
+		c.Direction = "forward"
+	}
+	raw := fmt.Sprintf("%s,%d,%d,%d,%d", c.Direction, c.Offset, c.Line, c.Size, c.ModNano)
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
@@ -541,18 +700,32 @@ func decodeSearchCursor(cursor string) (searchCursor, error) {
 		return searchCursor{}, ErrInvalidCursor
 	}
 	parts := strings.Split(string(raw), ",")
-	if len(parts) != 4 {
+	direction := "forward"
+	valsStart := 0
+	if len(parts) == 5 {
+		direction, err = normalizeSearchDirection(parts[0])
+		if err != nil {
+			return searchCursor{}, ErrInvalidCursor
+		}
+		valsStart = 1
+	} else if len(parts) != 4 {
 		return searchCursor{}, ErrInvalidCursor
 	}
 	vals := make([]int64, 4)
-	for i, part := range parts {
-		v, err := strconv.ParseInt(part, 10, 64)
+	for i := 0; i < 4; i++ {
+		v, err := strconv.ParseInt(parts[valsStart+i], 10, 64)
 		if err != nil {
 			return searchCursor{}, ErrInvalidCursor
 		}
 		vals[i] = v
 	}
-	return searchCursor{Offset: vals[0], Line: vals[1], Size: vals[2], ModNano: vals[3]}, nil
+	return searchCursor{
+		Direction: direction,
+		Offset:    vals[0],
+		Line:      vals[1],
+		Size:      vals[2],
+		ModNano:   vals[3],
+	}, nil
 }
 
 // SearchFile searches the complete contents of a text/log file for a
@@ -560,8 +733,22 @@ func decodeSearchCursor(cursor string) (searchCursor, error) {
 // the cursor advances past a complete source line so continuation cannot
 // repeat a truncated line.
 func SearchFile(ctx context.Context, workingRoot, rel, query, cursor string, maxBytes int64) (*SearchResponse, error) {
+	return SearchFileWithOptions(ctx, workingRoot, rel, query, SearchOptions{
+		Cursor:   cursor,
+		MaxBytes: maxBytes,
+	})
+}
+
+// SearchFileWithOptions searches in the requested direction and returns a
+// bounded page of matching lines. Forward pages advance toward EOF; backward
+// pages scan in bounded chunks from the cursor/EOF toward BOF.
+func SearchFileWithOptions(ctx context.Context, workingRoot, rel, query string, opts SearchOptions) (*SearchResponse, error) {
 	if strings.TrimSpace(query) == "" {
 		return nil, ErrInvalidQuery
+	}
+	direction, err := normalizeSearchDirection(opts.Direction)
+	if err != nil {
+		return nil, err
 	}
 	target, err := resolveInsideRoot(workingRoot, rel)
 	if err != nil {
@@ -577,23 +764,9 @@ func SearchFile(ctx context.Context, workingRoot, rel, query, cursor string, max
 	if info.IsDir() {
 		return nil, ErrIsDirectory
 	}
+	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = 1 << 20
-	}
-	startOffset := int64(0)
-	startLine := int64(1)
-	if cursor != "" {
-		c, err := decodeSearchCursor(cursor)
-		if err != nil {
-			return nil, err
-		}
-		if c.Size != info.Size() || c.ModNano != info.ModTime().UnixNano() {
-			return nil, ErrFileChanged
-		}
-		if c.Offset < 0 || c.Offset > info.Size() || c.Line < 1 {
-			return nil, ErrInvalidCursor
-		}
-		startOffset, startLine = c.Offset, c.Line
 	}
 	f, err := os.Open(target)
 	if err != nil {
@@ -604,6 +777,27 @@ func SearchFile(ctx context.Context, workingRoot, rel, query, cursor string, max
 	nProbe, _ := f.ReadAt(probe, 0)
 	if bytes.IndexByte(probe[:nProbe], 0) >= 0 {
 		return nil, ErrNotText
+	}
+	if direction == "backward" {
+		return searchBackward(ctx, f, info, workingRoot, rel, query, opts.Cursor, maxBytes)
+	}
+	startOffset := int64(0)
+	startLine := int64(1)
+	if opts.Cursor != "" {
+		c, err := decodeSearchCursor(opts.Cursor)
+		if err != nil {
+			return nil, err
+		}
+		if c.Direction != "forward" {
+			return nil, ErrInvalidCursor
+		}
+		if c.Size != info.Size() || c.ModNano != info.ModTime().UnixNano() {
+			return nil, ErrFileChanged
+		}
+		if c.Offset < 0 || c.Offset > info.Size() || c.Line < 1 {
+			return nil, ErrInvalidCursor
+		}
+		startOffset, startLine = c.Offset, c.Line
 	}
 	if startOffset > 0 {
 		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
@@ -627,6 +821,7 @@ func SearchFile(ctx context.Context, workingRoot, rel, query, cursor string, max
 		} else if perr != nil {
 			return nil, perr
 		}
+		lineByteOffset := offset
 		var display []byte
 		displayTruncated := false
 		matched := false
@@ -686,6 +881,7 @@ func SearchFile(ctx context.Context, workingRoot, rel, query, cursor string, max
 		if matched {
 			text := string(display)
 			matches = append(matches, SearchMatch{
+				ByteOffset: lineByteOffset,
 				LineNumber: lineNo,
 				Text:       text,
 				Truncated:  displayTruncated,
@@ -696,10 +892,11 @@ func SearchFile(ctx context.Context, workingRoot, rel, query, cursor string, max
 		if matched && (len(matches) >= SearchMaxLines || usedBytes >= maxBytes) {
 			if _, perr := reader.Peek(1); perr == nil {
 				nextCursor = encodeSearchCursor(searchCursor{
-					Offset:  offset,
-					Line:    lineNo,
-					Size:    info.Size(),
-					ModNano: info.ModTime().UnixNano(),
+					Direction: "forward",
+					Offset:    offset,
+					Line:      lineNo,
+					Size:      info.Size(),
+					ModNano:   info.ModTime().UnixNano(),
 				})
 			} else if perr != io.EOF {
 				return nil, perr
@@ -714,6 +911,249 @@ func SearchFile(ctx context.Context, workingRoot, rel, query, cursor string, max
 		Matches:     matches,
 		NextCursor:  nextCursor,
 		Size:        info.Size(),
+		ModTime:     info.ModTime(),
+	}, nil
+}
+
+const searchScanBlockBytes = 64 * 1024
+
+func countSearchLines(ctx context.Context, f *os.File, size int64) (int64, error) {
+	if size == 0 {
+		return 0, nil
+	}
+	buf := make([]byte, searchScanBlockBytes)
+	var offset int64
+	var newlines int64
+	var lastByte byte
+	for offset < size {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		want := int64(len(buf))
+		if remaining := size - offset; remaining < want {
+			want = remaining
+		}
+		n, err := f.ReadAt(buf[:want], offset)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+		if n == 0 {
+			break
+		}
+		chunk := buf[:n]
+		newlines += int64(bytes.Count(chunk, []byte{'\n'}))
+		lastByte = chunk[n-1]
+		offset += int64(n)
+	}
+	total := newlines
+	if lastByte != '\n' {
+		total++
+	}
+	return total, nil
+}
+
+func readByteAt(f *os.File, offset int64) (byte, error) {
+	var b [1]byte
+	_, err := f.ReadAt(b[:], offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return 0, err
+	}
+	return b[0], nil
+}
+
+func searchBackward(
+	ctx context.Context,
+	f *os.File,
+	info os.FileInfo,
+	workingRoot, rel, query, cursor string,
+	maxBytes int64,
+) (*SearchResponse, error) {
+	size := info.Size()
+	scanEnd := size
+	lineNo := int64(0)
+	if cursor != "" {
+		c, err := decodeSearchCursor(cursor)
+		if err != nil {
+			return nil, err
+		}
+		if c.Direction != "backward" {
+			return nil, ErrInvalidCursor
+		}
+		if c.Size != size || c.ModNano != info.ModTime().UnixNano() {
+			return nil, ErrFileChanged
+		}
+		if c.Offset < 0 || c.Offset > size || c.Line < 1 {
+			return nil, ErrInvalidCursor
+		}
+		scanEnd = c.Offset
+		lineNo = c.Line
+	} else if size > 0 {
+		total, err := countSearchLines(ctx, f, size)
+		if err != nil {
+			return nil, err
+		}
+		lineNo = total
+	}
+	qLower := strings.ToLower(query)
+	keepLen := len(query)*4 + 8
+	matches := make([]SearchMatch, 0)
+	var usedBytes int64
+	var nextCursor string
+
+	haveLine := false
+	lineEnd := scanEnd
+	rightNewline := false
+	matched := false
+	var suffixPrefix []byte
+	stop := false
+
+	emitLine := func(start int64) error {
+		contentEnd := lineEnd
+		if rightNewline && contentEnd > start {
+			last, err := readByteAt(f, contentEnd-1)
+			if err != nil {
+				return err
+			}
+			if last == '\r' {
+				contentEnd--
+			}
+		}
+		if matched {
+			remaining := maxBytes - usedBytes
+			if remaining < 0 {
+				remaining = 0
+			}
+			lineLen := contentEnd - start
+			if lineLen < 0 {
+				lineLen = 0
+			}
+			displayLen := lineLen
+			truncated := false
+			if displayLen > remaining {
+				displayLen = remaining
+				truncated = true
+			}
+			text := ""
+			if displayLen > 0 {
+				buf := make([]byte, displayLen)
+				n, err := f.ReadAt(buf, start)
+				if err != nil && !errors.Is(err, io.EOF) {
+					return err
+				}
+				text = string(buf[:n])
+			}
+			matches = append(matches, SearchMatch{
+				ByteOffset: start,
+				LineNumber: lineNo,
+				Text:       text,
+				Truncated:  truncated,
+			})
+			usedBytes += int64(len(text))
+			if len(matches) >= SearchMaxLines || usedBytes >= maxBytes {
+				stop = true
+				if start > 0 && lineNo > 1 {
+					nextCursor = encodeSearchCursor(searchCursor{
+						Direction: "backward",
+						Offset:    start,
+						Line:      lineNo - 1,
+						Size:      size,
+						ModNano:   info.ModTime().UnixNano(),
+					})
+				}
+			}
+		}
+		return nil
+	}
+	resetLine := func(end int64, rightNL bool) {
+		lineEnd = end
+		rightNewline = rightNL
+		haveLine = true
+		matched = false
+		suffixPrefix = nil
+	}
+	feedContent := func(segment []byte) {
+		if len(segment) == 0 {
+			return
+		}
+		haveLine = true
+		if matched {
+			return
+		}
+		comb := string(segment) + string(suffixPrefix)
+		if strings.Contains(strings.ToLower(comb), qLower) {
+			matched = true
+			return
+		}
+		if len(comb) > keepLen {
+			suffixPrefix = []byte(comb[:keepLen])
+		} else {
+			suffixPrefix = []byte(comb)
+		}
+	}
+
+	pos := scanEnd
+	for pos > 0 && !stop {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		blockStart := pos - searchScanBlockBytes
+		if blockStart < 0 {
+			blockStart = 0
+		}
+		buf := make([]byte, pos-blockStart)
+		n, err := f.ReadAt(buf, blockStart)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		if n == 0 {
+			break
+		}
+		buf = buf[:n]
+		segEnd := len(buf)
+		for segEnd > 0 && !stop {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			idx := bytes.LastIndexByte(buf[:segEnd], '\n')
+			if idx < 0 {
+				feedContent(buf[:segEnd])
+				segEnd = 0
+				break
+			}
+			if idx+1 < segEnd {
+				feedContent(buf[idx+1 : segEnd])
+			}
+			nlPos := blockStart + int64(idx)
+			if haveLine {
+				lineStart := nlPos + 1
+				if err := emitLine(lineStart); err != nil {
+					return nil, err
+				}
+				if stop {
+					break
+				}
+				lineNo--
+			}
+			resetLine(nlPos, true)
+			segEnd = idx
+		}
+		if stop {
+			break
+		}
+		pos = blockStart
+	}
+	if !stop && pos == 0 && size > 0 && haveLine {
+		if err := emitLine(0); err != nil {
+			return nil, err
+		}
+	}
+	return &SearchResponse{
+		WorkingRoot: workingRoot,
+		Path:        rel,
+		Query:       query,
+		Matches:     matches,
+		NextCursor:  nextCursor,
+		Size:        size,
 		ModTime:     info.ModTime(),
 	}, nil
 }

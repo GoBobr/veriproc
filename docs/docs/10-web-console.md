@@ -478,23 +478,42 @@ mode; each request stays bounded by `ui.preview_max_bytes`, and an end-of-file o
 start-of-file marker appears when no more content exists in that direction.
 
 The log search box performs dynamic, whole-file search for a case-insensitive literal
-substring. When a query is present, only matching lines (with line numbers and
-highlighted matches) are shown, and additional result pages are loaded on demand. The
-inline **×** button clears the query and restores the normal preview.
-Responses are bounded to at most 100 matching lines and `ui.preview_max_bytes`; an
+substring. By default the ordinary log stays visible: the pane scrolls to and highlights
+the current match in a bounded, line-aligned window around it, the navigation bar shows
+the match's line number, and the `<`, `>`, and **backwards** controls move between matches.
+When the loaded window already contains several matches, navigation simply moves the
+highlight and scroll position within that loaded content without reloading it from disk; a
+new bounded window is fetched only when the target match lies outside the loaded content.
+`<` and `>` wrap at file boundaries; **backwards** reverses the search direction and
+starts from the corresponding file boundary (bottom for backward, top for forward). The
+navigation controls are disabled and grayed out until the query locates at least one
+match. The pane does not precompute a total match count.
+
+Checking the **filter** checkbox to the right of the search field switches the active
+query to the filtered view: only matching lines (with line numbers and highlighted
+matches) are shown, and additional result pages are loaded on demand. Unchecking it
+returns to the ordinary log with match navigation for the same query. The inline **×**
+button clears the query, current match, line number, direction, and navigation state and
+restores the ordinary preview.
+
+Search responses are bounded to at most 100 matching lines and `ui.preview_max_bytes`; an
 oversized matching line is marked truncated and pagination advances past its complete
-source line.
+source line. Match-centered preview windows are line-aligned and likewise bounded by
+`ui.preview_max_bytes`.
 
 The gateway endpoints are:
 
 ```
 GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/tree?path=...
-GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/file?path=...&mode=head|tail&offset=...
-GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/search?path=...&q=...&cursor=...
+GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/file?path=...&mode=head|tail&offset=...&around=...
+GET /api/console/instances/{instance_id}/tasks/{task_id}/runs/{retry_index}/search?path=...&q=...&cursor=...&direction=forward|backward
 ```
 
-Search rejects an escaping path and returns `409 file_changed` if a continuation cursor
-refers to a file whose size or modification time changed.
+`around` requests a bounded preview window around a matching line byte offset (reported
+as `byte_offset` per search match and `around_offset` in the preview response).
+`direction` defaults to `forward`. Search rejects an escaping path and returns
+`409 file_changed` if a continuation cursor refers to a file whose size or modification
+time changed.
 
 ### Repeat publication
 

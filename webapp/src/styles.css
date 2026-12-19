@@ -786,6 +786,30 @@ button.danger:disabled { opacity: 0.5; cursor: not-allowed; }
   max-width: 150px;
 }
 .tree-pane li.symlink-escape .symlink-target { color: var(--danger); }
+.preview-pane .log-search-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.preview-pane .log-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+}
+.preview-pane .log-search-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.preview-pane .search-match-line {
+  color: var(--muted);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 10px;
+}
 .preview-pane .log-search-wrap {
   position: relative;
   display: inline-flex;
@@ -830,11 +854,17 @@ button.danger:disabled { opacity: 0.5; cursor: not-allowed; }
   text-align: right;
   flex: 0 0 auto;
 }
-.preview-pane .log-lines mark {
+.preview-pane .log-lines mark,
+.preview-pane .log-match-window mark {
   background: var(--paused);
   color: black;
   border-radius: 2px;
   padding: 0 1px;
+}
+.preview-pane .log-match-window mark.current-match {
+  background: var(--accent);
+  color: white;
+  outline: 1px solid var(--accent);
 }
 .preview-pane .log-empty { color: var(--muted); font-style: italic; font-size: 12px; padding: 8px; }
 .preview-pane .load-more { display: block; margin: 6px auto; }

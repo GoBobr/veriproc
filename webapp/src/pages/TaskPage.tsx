@@ -9,7 +9,9 @@ import type {
   PreviewResponse,
   Publication,
   RunArtifactsResponse,
+  SearchDirection,
   SearchMatch,
+  SearchResponse,
   TreeEntry,
   TreeResponse,
 } from "../api/types";
@@ -294,6 +296,31 @@ interface SearchState {
   modTime?: string;
 }
 
+interface NavSearchState {
+  query: string;
+  path: string;
+  direction: SearchDirection;
+  matches: SearchMatch[];
+  currentIndex: number;
+  backwardCursor: string | null;
+  forwardCursor: string | null;
+  atStart: boolean;
+  atEnd: boolean;
+  size: number;
+  modTime?: string;
+}
+
+interface MatchWindowState {
+  path: string;
+  query: string;
+  retryIndex: number;
+  reloadTick: number;
+  lineNumber: number;
+  byteOffset: number;
+  preview: PreviewState;
+  aroundOffset: number;
+}
+
 function toPreviewState(path: string, data: PreviewResponse): PreviewState {
   return {
     path,
@@ -307,6 +334,66 @@ function toPreviewState(path: string, data: PreviewResponse): PreviewState {
     reason: data.reason,
     truncated: data.truncated,
     chunkBytes: Math.max(1, data.bytes_returned),
+  };
+}
+
+function previewCoversByteOffset(preview: PreviewState, byteOffset: number): boolean {
+  return byteOffset >= preview.startOffset && byteOffset < preview.endOffset;
+}
+
+function previewContainsMatch(preview: PreviewState, query: string, byteOffset: number): boolean {
+  if (!previewCoversByteOffset(preview, byteOffset)) return false;
+  const relative = byteOffset - preview.startOffset;
+  const idx = byteOffsetToStringIndex(preview.content, relative);
+  if (idx > 0 && preview.content[idx - 1] !== "\n") return false;
+  const nl = preview.content.indexOf("\n", idx);
+  const lineEnd = nl < 0 ? preview.content.length : nl;
+  return preview.content.slice(idx, lineEnd).toLowerCase().includes(query.toLowerCase());
+}
+
+function navStateFromForwardResponse(
+  res: SearchResponse,
+  query: string,
+  path: string,
+  direction: SearchDirection
+): NavSearchState {
+  const matches = res.matches ?? [];
+  const next = res.next_cursor || null;
+  return {
+    query,
+    path,
+    direction,
+    matches,
+    currentIndex: matches.length === 0 ? -1 : 0,
+    backwardCursor: null,
+    forwardCursor: next,
+    atStart: true,
+    atEnd: !next,
+    size: res.size,
+    modTime: res.mod_time,
+  };
+}
+
+function navStateFromBackwardResponse(
+  res: SearchResponse,
+  query: string,
+  path: string,
+  direction: SearchDirection
+): NavSearchState {
+  const matches = [...(res.matches ?? [])].reverse();
+  const next = res.next_cursor || null;
+  return {
+    query,
+    path,
+    direction,
+    matches,
+    currentIndex: matches.length - 1,
+    backwardCursor: next,
+    forwardCursor: null,
+    atStart: !next,
+    atEnd: true,
+    size: res.size,
+    modTime: res.mod_time,
   };
 }
 
@@ -338,11 +425,22 @@ function RunBrowser({
   const [reloadTick, setReloadTick] = useState(0);
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [filterMatches, setFilterMatches] = useState(false);
+  const [direction, setDirection] = useState<SearchDirection>("forward");
   const [search, setSearch] = useState<SearchState | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchErr, setSearchErr] = useState<string | null>(null);
   const [loadingMatches, setLoadingMatches] = useState(false);
+  const [navSearch, setNavSearch] = useState<NavSearchState | null>(null);
+  const [navLoading, setNavLoading] = useState(false);
+  const [navErr, setNavErr] = useState<string | null>(null);
+  const [navPageLoading, setNavPageLoading] = useState(false);
+  const [matchWindow, setMatchWindow] = useState<MatchWindowState | null>(null);
+  const [matchWindowLoading, setMatchWindowLoading] = useState(false);
+  const [matchWindowErr, setMatchWindowErr] = useState<Error | null>(null);
   const searchReqRef = useRef(0);
+  const navReqRef = useRef(0);
+  const windowReqRef = useRef(0);
   const previewPaneRef = useRef<HTMLDivElement | null>(null);
   const treeQ = useFetch<TreeResponse>(
     () => client.listTree(instanceID, taskID, retryIndex, path),
@@ -426,11 +524,11 @@ function RunBrowser({
 
   const textKind = preview?.kind === "text" || preview?.kind === "log";
 
-  // Whole-file search. Each query change starts at the beginning; the server
-  // paginates matching lines with an opaque continuation cursor.
+  // Filtered whole-file search. Each query change starts at the beginning;
+  // the server paginates matching lines with an opaque continuation cursor.
   useEffect(() => {
     const q = debouncedQuery;
-    if (!previewPath || previewIsImage || symlinkInfo || !q || !textKind) {
+    if (!previewPath || previewIsImage || symlinkInfo || !q || !textKind || !filterMatches) {
       searchReqRef.current++;
       setSearch(null);
       setSearchErr(null);
@@ -463,7 +561,115 @@ function RunBrowser({
         if (!cancelled && reqId === searchReqRef.current) setSearchLoading(false);
       });
     return () => { cancelled = true; };
-  }, [debouncedQuery, previewPath, previewIsImage, retryIndex, symlinkInfo, reloadTick, textKind]);
+  }, [debouncedQuery, previewPath, previewIsImage, retryIndex, symlinkInfo, reloadTick, textKind, filterMatches]);
+
+  // Unfiltered whole-file search starts from the boundary for the active
+  // direction: BOF for forward, EOF for backward.
+  useEffect(() => {
+    const q = debouncedQuery;
+    if (!previewPath || previewIsImage || symlinkInfo || !q || !textKind || filterMatches) {
+      navReqRef.current++;
+      setNavSearch(null);
+      setNavErr(null);
+      setNavLoading(false);
+      setNavPageLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const reqId = ++navReqRef.current;
+    setNavSearch(null);
+    setNavErr(null);
+    setNavLoading(true);
+    setNavPageLoading(false);
+    setMatchWindow(null);
+    setMatchWindowErr(null);
+    setMatchWindowLoading(false);
+    client.searchFile(instanceID, taskID, retryIndex, previewPath, q, { direction })
+      .then((res) => {
+        if (cancelled || reqId !== navReqRef.current) return;
+        setNavSearch(
+          direction === "backward"
+            ? navStateFromBackwardResponse(res, q, previewPath, direction)
+            : navStateFromForwardResponse(res, q, previewPath, direction)
+        );
+      })
+      .catch((e) => {
+        if (cancelled || reqId !== navReqRef.current) return;
+        setNavSearch(null);
+        setNavErr((e as Error).message);
+      })
+      .finally(() => {
+        if (!cancelled && reqId === navReqRef.current) setNavLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [debouncedQuery, previewPath, previewIsImage, retryIndex, symlinkInfo, reloadTick, textKind, filterMatches, direction]);
+
+  const currentMatch = navSearch && navSearch.currentIndex >= 0
+    ? navSearch.matches[navSearch.currentIndex] ?? null
+    : null;
+  const currentByteOffset = currentMatch?.byte_offset;
+  const currentLineNumber = currentMatch?.line_number;
+
+  // Fetch a bounded, line-aligned preview window around the current match.
+  // If the already-loaded window also contains the target match (multiple
+  // matches in one visible page), reuse it and only move the highlight/scroll.
+  useEffect(() => {
+    if (filterMatches || !previewPath || previewIsImage || symlinkInfo || !debouncedQuery || currentByteOffset === undefined) {
+      windowReqRef.current++;
+      setMatchWindow(null);
+      setMatchWindowErr(null);
+      setMatchWindowLoading(false);
+      return;
+    }
+    if (
+      matchWindow &&
+      matchWindow.path === previewPath &&
+      matchWindow.query === debouncedQuery &&
+      matchWindow.retryIndex === retryIndex &&
+      matchWindow.reloadTick === reloadTick &&
+      (matchWindow.byteOffset === currentByteOffset || previewContainsMatch(matchWindow.preview, debouncedQuery, currentByteOffset))
+    ) {
+      setMatchWindowErr(null);
+      setMatchWindowLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const reqId = ++windowReqRef.current;
+    setMatchWindow(null);
+    setMatchWindowErr(null);
+    setMatchWindowLoading(true);
+    client.previewFile(instanceID, taskID, retryIndex, previewPath, { around: currentByteOffset })
+      .then((data) => {
+        if (cancelled || reqId !== windowReqRef.current) return;
+        setMatchWindow({
+          path: previewPath,
+          query: debouncedQuery,
+          retryIndex,
+          reloadTick,
+          lineNumber: currentLineNumber ?? 0,
+          byteOffset: currentByteOffset,
+          preview: toPreviewState(previewPath, data),
+          aroundOffset: data.around_offset ?? 0,
+        });
+      })
+      .catch((e) => {
+        if (cancelled || reqId !== windowReqRef.current) return;
+        setMatchWindow(null);
+        setMatchWindowErr(e as Error);
+      })
+      .finally(() => {
+        if (!cancelled && reqId === windowReqRef.current) setMatchWindowLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [filterMatches, previewPath, previewIsImage, retryIndex, symlinkInfo, debouncedQuery, currentByteOffset, currentLineNumber, reloadTick]);
+
+  useEffect(() => {
+    if (!matchWindow || matchWindowLoading) return;
+    const mark = previewPaneRef.current?.querySelector("mark.current-match") as HTMLElement | null;
+    if (mark && typeof mark.scrollIntoView === "function") {
+      mark.scrollIntoView({ block: "center", inline: "nearest" });
+    }
+  }, [matchWindow, matchWindowLoading, currentByteOffset, currentLineNumber]);
 
   const loadMorePreview = async () => {
     if (!preview || loadingMore || !textKind) return;
@@ -534,7 +740,8 @@ function RunBrowser({
     const reqId = searchReqRef.current;
     try {
       const res = await client.searchFile(
-        instanceID, taskID, retryIndex, previewPath, search.query, search.nextCursor
+        instanceID, taskID, retryIndex, previewPath, search.query,
+        { cursor: search.nextCursor }
       );
       if (reqId !== searchReqRef.current) return;
       setSearch((prev) => prev ? {
@@ -556,11 +763,115 @@ function RunBrowser({
     }
   };
 
-  const selectEntry = (e: TreeEntry) => {
+  const clearSearch = () => {
+    searchReqRef.current++;
+    navReqRef.current++;
+    windowReqRef.current++;
     setSearchInput("");
     setDebouncedQuery("");
     setSearch(null);
     setSearchErr(null);
+    setSearchLoading(false);
+    setLoadingMatches(false);
+    setNavSearch(null);
+    setNavErr(null);
+    setNavLoading(false);
+    setNavPageLoading(false);
+    setMatchWindow(null);
+    setMatchWindowErr(null);
+    setMatchWindowLoading(false);
+    setDirection("forward");
+  };
+
+  const navigateMatch = async (action: "prev" | "next") => {
+    if (!navSearch || navSearch.currentIndex < 0 || !previewPath || !debouncedQuery || filterMatches || navLoading || navPageLoading) {
+      return;
+    }
+    const state = navSearch;
+    const reqId = ++navReqRef.current;
+    const step = state.direction === "forward"
+      ? (action === "next" ? 1 : -1)
+      : (action === "next" ? -1 : 1);
+    const target = state.currentIndex + step;
+    if (target >= 0 && target < state.matches.length) {
+      setNavSearch({ ...state, currentIndex: target });
+      return;
+    }
+    setNavPageLoading(true);
+    try {
+      if (target >= state.matches.length) {
+        if (!state.atEnd && state.forwardCursor) {
+          const res = await client.searchFile(instanceID, taskID, retryIndex, state.path, state.query, {
+            cursor: state.forwardCursor,
+            direction: "forward",
+          });
+          if (reqId !== navReqRef.current) return;
+          const nextMatches = res.matches ?? [];
+          setNavSearch({
+            ...state,
+            matches: nextMatches.length > 0 ? [...state.matches, ...nextMatches] : state.matches,
+            currentIndex: nextMatches.length > 0 ? state.matches.length : state.currentIndex,
+            forwardCursor: res.next_cursor || null,
+            atEnd: !res.next_cursor,
+          });
+          return;
+        }
+        // Wrap to the first match in the file (BOF).
+        if (state.atStart) {
+          setNavSearch({ ...state, currentIndex: 0 });
+          return;
+        }
+        const res = await client.searchFile(instanceID, taskID, retryIndex, state.path, state.query, {
+          direction: "forward",
+        });
+        if (reqId !== navReqRef.current) return;
+        setNavSearch(navStateFromForwardResponse(res, state.query, state.path, state.direction));
+        return;
+      }
+      if (!state.atStart && state.backwardCursor) {
+        const res = await client.searchFile(instanceID, taskID, retryIndex, state.path, state.query, {
+          cursor: state.backwardCursor,
+          direction: "backward",
+        });
+        if (reqId !== navReqRef.current) return;
+        const pageAsc = [...(res.matches ?? [])].reverse();
+        setNavSearch({
+          ...state,
+          matches: pageAsc.length > 0 ? [...pageAsc, ...state.matches] : state.matches,
+          currentIndex: pageAsc.length > 0 ? pageAsc.length - 1 : state.currentIndex,
+          backwardCursor: res.next_cursor || null,
+          atStart: !res.next_cursor,
+        });
+        return;
+      }
+      // Wrap to the last match in the file (EOF).
+      if (state.atEnd) {
+        setNavSearch({ ...state, currentIndex: state.matches.length - 1 });
+        return;
+      }
+      const res = await client.searchFile(instanceID, taskID, retryIndex, state.path, state.query, {
+        direction: "backward",
+      });
+      if (reqId !== navReqRef.current) return;
+      setNavSearch(navStateFromBackwardResponse(res, state.query, state.path, state.direction));
+    } catch (e) {
+      if (reqId !== navReqRef.current) return;
+      const msg = (e as Error).message;
+      if (msg.toLowerCase().includes("file changed")) {
+        setNavSearch(null);
+        setNavErr(null);
+        setReloadTick((t) => t + 1);
+      } else {
+        setNavErr(msg);
+      }
+    } finally {
+      if (reqId === navReqRef.current) setNavPageLoading(false);
+    }
+  };
+
+  const selectEntry = (e: TreeEntry) => {
+    clearSearch();
+    setFilterMatches(false);
     setFollow(false);
     setPreview(null);
     setPreviewErr(null);
@@ -596,6 +907,20 @@ function RunBrowser({
   const previewTruncated = !!preview && (
     previewMode === "head" ? preview.endOffset < preview.size : preview.startOffset > 0
   );
+  const navEnabled = textKind && !filterMatches && searching && !!navSearch && navSearch.matches.length > 0 &&
+    !navLoading && !navPageLoading;
+  const filteredSearching = textKind && filterMatches && searching;
+  const unfilteredSearching = textKind && !filterMatches && searching;
+  const showBaselinePreview = textKind && !!preview &&
+    !filteredSearching && !(unfilteredSearching && !!currentMatch);
+  const displayTruncated = unfilteredSearching && currentMatch && matchWindow
+    ? matchWindow.preview.truncated
+    : previewTruncated;
+  const matchWindowTargetOffset = matchWindow && currentMatch
+    ? (matchWindow.byteOffset === currentMatch.byte_offset
+        ? matchWindow.aroundOffset
+        : Math.max(0, currentMatch.byte_offset - matchWindow.preview.startOffset))
+    : 0;
 
   return (
     <div class="split-panes">
@@ -639,8 +964,8 @@ function RunBrowser({
       <div class={`preview-pane${!previewIsImage && wrap ? " wrap" : ""}`}>
         <div class="toolbar">
           <span>{symlinkInfo ? symlinkInfo.path : (previewPath || "(select a file)")}</span>
-          {!previewIsImage && !symlinkInfo && previewTruncated && <span class="truncated">truncated</span>}
-          {!previewIsImage && !symlinkInfo && preview && previewMode === "tail" && (
+          {!previewIsImage && !symlinkInfo && displayTruncated && <span class="truncated">truncated</span>}
+          {!previewIsImage && !symlinkInfo && showBaselinePreview && preview && previewMode === "tail" && (
             <span class="preview-offset">byte {preview.startOffset}+</span>
           )}
           {previewIsImage ? (
@@ -694,35 +1019,39 @@ function RunBrowser({
               </label>
               {textKind && (
                 <>
-                  <div class="log-search-wrap">
-                    <input
-                      type="search"
-                      class="log-search"
-                      placeholder="search in file…"
-                      aria-label="search log lines"
-                      value={searchInput}
-                      onInput={(e) => setSearchInput((e.target as HTMLInputElement).value)}
-                    />
-                    {searchInput !== "" && (
-                      <button
-                        type="button"
-                        class="log-search-clear"
-                        aria-label="clear search"
-                        title="Clear search"
-                        onClick={() => {
-                          searchReqRef.current++;
-                          setSearchInput("");
-                          setDebouncedQuery("");
-                          setSearch(null);
-                          setSearchErr(null);
-                          setSearchLoading(false);
-                        }}
-                      >
-                        ×
-                      </button>
-                    )}
+                  <div class="log-search-controls">
+                    <div class="log-search-wrap">
+                      <input
+                        type="search"
+                        class="log-search"
+                        placeholder="search in file…"
+                        aria-label="search log lines"
+                        value={searchInput}
+                        onInput={(e) => setSearchInput((e.target as HTMLInputElement).value)}
+                      />
+                      {searchInput !== "" && (
+                        <button
+                          type="button"
+                          class="log-search-clear"
+                          aria-label="clear search"
+                          title="Clear search"
+                          onClick={clearSearch}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                    <label class="log-filter-toggle">
+                      <input
+                        type="checkbox"
+                        aria-label="filter"
+                        checked={filterMatches}
+                        onChange={(e) => setFilterMatches((e.target as HTMLInputElement).checked)}
+                      />{" "}
+                      filter
+                    </label>
                   </div>
-                  {searching && (
+                  {filterMatches && searching && (
                     <span class="search-count">
                       {searchLoading
                         ? "searching…"
@@ -730,6 +1059,51 @@ function RunBrowser({
                           ? `${search.matches.length}${search.nextCursor ? "+" : ""} lines`
                           : ""}
                     </span>
+                  )}
+                  {!filterMatches && (
+                    <div class="log-search-nav" data-testid="log-search-nav">
+                      <button
+                        type="button"
+                        class="secondary small"
+                        aria-label="previous match"
+                        title="Previous match"
+                        disabled={!navEnabled}
+                        onClick={() => void navigateMatch("prev")}
+                      >
+                        &lt;
+                      </button>
+                      <button
+                        type="button"
+                        class="secondary small"
+                        aria-label="next match"
+                        title="Next match"
+                        disabled={!navEnabled}
+                        onClick={() => void navigateMatch("next")}
+                      >
+                        &gt;
+                      </button>
+                      <button
+                        type="button"
+                        class={`secondary small${direction === "backward" ? " active" : ""}`}
+                        aria-label="backwards"
+                        aria-pressed={direction === "backward"}
+                        disabled={!navEnabled}
+                        onClick={() => setDirection((d) => d === "forward" ? "backward" : "forward")}
+                      >
+                        backwards
+                      </button>
+                      {currentMatch && (
+                        <span class="search-match-line" data-testid="match-line-number">
+                          line {currentMatch.line_number}
+                        </span>
+                      )}
+                      {unfilteredSearching && navLoading && (
+                        <span class="search-count">searching…</span>
+                      )}
+                      {unfilteredSearching && !navLoading && !navErr && navSearch && navSearch.matches.length === 0 && (
+                        <span class="search-count" data-testid="search-no-matches">no matches</span>
+                      )}
+                    </div>
                   )}
                 </>
               )}
@@ -773,7 +1147,7 @@ function RunBrowser({
               </div>
             </div>
           )}
-          {!symlinkInfo && !previewIsImage && textKind && searching && (
+          {!symlinkInfo && !previewIsImage && filteredSearching && (
             <>
               {searchLoading && <div class="binary">searching…</div>}
               {!searchLoading && searchErr && (
@@ -810,7 +1184,25 @@ function RunBrowser({
               )}
             </>
           )}
-          {!symlinkInfo && !previewIsImage && textKind && !searching && preview && (
+          {!symlinkInfo && !previewIsImage && unfilteredSearching && (
+            <>
+              {navErr && <div class="degraded-msg">search: {navErr}</div>}
+              {currentMatch && (
+                <>
+                  {matchWindowLoading && <div class="binary">loading match…</div>}
+                  {!matchWindowLoading && matchWindowErr && (
+                    <div class="degraded-msg">preview: {matchWindowErr.message}</div>
+                  )}
+                  {!matchWindowLoading && matchWindow && (
+                    <pre data-testid="preview-content" class="log-match-window">
+                      {highlightWindow(matchWindow.preview.content, matchWindow.query, matchWindowTargetOffset)}
+                    </pre>
+                  )}
+                </>
+              )}
+            </>
+          )}
+          {!symlinkInfo && !previewIsImage && showBaselinePreview && preview && (
             <>
               {previewMode === "tail" && (
                 canLoadMore ? (
@@ -861,6 +1253,49 @@ function highlightMatch(text: string, query: string): ComponentChildren {
     if (idx < 0) break;
     if (idx > from) parts.push(text.slice(from, idx));
     parts.push(<mark key={key++}>{text.slice(idx, idx + query.length)}</mark>);
+    from = idx + query.length;
+    if (q.length === 0) break;
+  }
+  if (from < text.length) parts.push(text.slice(from));
+  return parts;
+}
+
+function byteOffsetToStringIndex(text: string, byteOffset: number): number {
+  if (byteOffset <= 0) return 0;
+  let bytes = 0;
+  let i = 0;
+  while (i < text.length && bytes < byteOffset) {
+    const code = text.codePointAt(i) ?? 0;
+    const len = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+    if (bytes + len > byteOffset) break;
+    bytes += len;
+    i += code > 0xffff ? 2 : 1;
+  }
+  return i;
+}
+
+function highlightWindow(text: string, query: string, aroundOffset: number): ComponentChildren {
+  if (!query) return text;
+  const lineStart = byteOffsetToStringIndex(text, aroundOffset);
+  const nl = text.indexOf("\n", lineStart);
+  const lineEnd = nl < 0 ? text.length : nl;
+  const lower = text.toLowerCase();
+  const q = query.toLowerCase();
+  const parts: ComponentChildren[] = [];
+  let from = 0;
+  let key = 0;
+  let currentMarked = false;
+  while (from <= text.length) {
+    const idx = lower.indexOf(q, from);
+    if (idx < 0) break;
+    if (idx > from) parts.push(text.slice(from, idx));
+    const isCurrent = !currentMarked && idx >= lineStart && idx < lineEnd;
+    if (isCurrent) currentMarked = true;
+    parts.push(
+      <mark key={key++} class={isCurrent ? "current-match" : undefined}>
+        {text.slice(idx, idx + query.length)}
+      </mark>
+    );
     from = idx + query.length;
     if (q.length === 0) break;
   }

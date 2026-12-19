@@ -129,9 +129,11 @@ export interface PreviewResponse {
   bytes_returned: number;
   content?: string;
   reason?: string;
+  around_offset?: number;
 }
 
 export interface SearchMatch {
+  byte_offset: number;
   line_number: number;
   text: string;
   truncated?: boolean;
@@ -146,6 +148,8 @@ export interface SearchResponse {
   size: number;
   mod_time?: string;
 }
+
+export type SearchDirection = "forward" | "backward";
 
 export type OnExistingPolicy = "verify" | "overwrite" | "skip";
 

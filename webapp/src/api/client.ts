@@ -246,12 +246,13 @@ export class ConsoleClient {
     taskID: string,
     retryIndex: number,
     path: string,
-    opts?: { mode?: "head" | "tail"; limit?: number; offset?: number }
+    opts?: { mode?: "head" | "tail"; limit?: number; offset?: number; around?: number }
   ) => {
     const params = new URLSearchParams({ path });
     if (opts?.mode) params.set("mode", opts.mode);
     if (opts?.limit) params.set("limit", String(opts.limit));
     if (opts?.offset !== undefined) params.set("offset", String(opts.offset));
+    if (opts?.around !== undefined) params.set("around", String(opts.around));
     return this.send<PreviewResponse>(
       "GET",
       `/api/console/instances/${enc(instanceID)}/tasks/${enc(taskID)}/runs/${retryIndex}/file?${params}`
@@ -264,10 +265,11 @@ export class ConsoleClient {
     retryIndex: number,
     path: string,
     query: string,
-    cursor?: string
+    opts?: { cursor?: string; direction?: "forward" | "backward" }
   ) => {
     const params = new URLSearchParams({ path, q: query });
-    if (cursor) params.set("cursor", cursor);
+    if (opts?.cursor) params.set("cursor", opts.cursor);
+    if (opts?.direction) params.set("direction", opts.direction);
     return this.send<SearchResponse>(
       "GET",
       `/api/console/instances/${enc(instanceID)}/tasks/${enc(taskID)}/runs/${retryIndex}/search?${params}`

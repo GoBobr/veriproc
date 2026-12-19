@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -767,6 +768,28 @@ func TestRouter_RunSearchAndPreviewOffset(t *testing.T) {
 	if len(res.Matches) != 2 || !strings.Contains(res.Matches[0].Text, "first needle") {
 		t.Fatalf("search result = %+v", res)
 	}
+	if res.Matches[0].ByteOffset != 0 {
+		t.Fatalf("forward byte_offset = %d, want 0", res.Matches[0].ByteOffset)
+	}
+
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/tasks/TASK-S/runs/0/search?path=app.log&q=needle&direction=backward", "viewertok", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("backward search = %d body=%s", rr.Code, rr.Body.String())
+	}
+	var back SearchResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &back); err != nil {
+		t.Fatal(err)
+	}
+	if len(back.Matches) != 2 || !strings.Contains(back.Matches[0].Text, "third needle") || back.Matches[0].LineNumber != 3 {
+		t.Fatalf("backward search result = %+v", back)
+	}
+
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/tasks/TASK-S/runs/0/search?path=app.log&q=needle&direction=sideways", "viewertok", nil))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid direction status = %d, want 400", rr.Code)
+	}
 
 	rr = httptest.NewRecorder()
 	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/tasks/TASK-S/runs/0/search?path=app.log&q=", "viewertok", nil))
@@ -791,6 +814,29 @@ func TestRouter_RunSearchAndPreviewOffset(t *testing.T) {
 	}
 	if prev.Offset != 6 || prev.Content != "needle" {
 		t.Fatalf("offset preview = %+v, want offset 6 content needle", prev)
+	}
+
+	around := strings.Index(body, "third needle")
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", fmt.Sprintf("/api/console/instances/vp1/tasks/TASK-S/runs/0/file?path=app.log&around=%d&limit=20", around), "viewertok", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("around preview = %d body=%s", rr.Code, rr.Body.String())
+	}
+	var aroundPrev PreviewResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &aroundPrev); err != nil {
+		t.Fatal(err)
+	}
+	if aroundPrev.Mode != "around" || aroundPrev.AroundOffset == nil || !strings.Contains(aroundPrev.Content, "third needle") {
+		t.Fatalf("around preview = %+v", aroundPrev)
+	}
+	if aroundPrev.Bytes > 20 {
+		t.Fatalf("around preview bytes = %d, want <= 20", aroundPrev.Bytes)
+	}
+
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/tasks/TASK-S/runs/0/file?path=app.log&around=-1", "viewertok", nil))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("negative around preview status = %d, want 400", rr.Code)
 	}
 }
 
