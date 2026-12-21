@@ -39,6 +39,9 @@ var (
 	ErrUnknownStation      = errors.New("tasks: unknown station")
 	ErrIdempotencyConflict = errors.New("tasks: idempotency conflict")
 	ErrTaskNotFound        = errors.New("tasks: task not found")
+	// ErrTriggerSlotEvaluated is returned when a scheduled task submission
+	// targets a (station, trigger, slot) that was already recorded.
+	ErrTriggerSlotEvaluated = errors.New("tasks: trigger slot already evaluated")
 )
 
 // SubmitInput is the canonical, transport-independent submission payload.
@@ -52,6 +55,14 @@ type SubmitInput struct {
 	Parent         *Parent
 	SplitGroupID   string
 	ClientMetadata map[string]any
+	// ScheduleTriggerID and ScheduledSlot carry trigger provenance for tasks
+	// created by a station schedule trigger. They must be both set or both
+	// zero.
+	ScheduleTriggerID string
+	ScheduledSlot     time.Time
+	// ScheduleWatermark is the trigger watermark to persist atomically with
+	// a trigger-created task. Zero means no watermark update.
+	ScheduleWatermark time.Time
 	// History carries the pre-built routing-history chain that should be
 	// embedded verbatim in the task's routing content. When non-nil each
 	// element must be a map[string]any with at least a station_id and
@@ -207,6 +218,10 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, er
 		SubmissionOrigin:     "client",
 		State:                "accepted",
 		CreatedAt:            now,
+		TriggerID:            in.ScheduleTriggerID,
+	}
+	if !in.ScheduledSlot.IsZero() {
+		task.ScheduledSlot = sql.NullTime{Time: in.ScheduledSlot.UTC(), Valid: true}
 	}
 	if in.Parent != nil {
 		task.ParentTaskID = in.Parent.TaskID
@@ -218,8 +233,27 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, er
 		task.SplitGroupID = in.SplitGroupID
 	}
 
-	// Persist task + idempotency record atomically.
+	// Persist task + idempotency record atomically. For trigger-created
+	// tasks the slot ledger and watermark advance participate in the same
+	// transaction so a crash cannot leave a task without its slot record or
+	// a slot record without its task.
 	err = s.store.InTx(ctx, func(tx *store.Tx) error {
+		if in.ScheduleTriggerID != "" {
+			inserted, serr := tx.Triggers().InsertSlot(ctx, &store.TriggerSlotRecord{
+				StationID:  rev.StationID,
+				TriggerID:  in.ScheduleTriggerID,
+				Slot:       in.ScheduledSlot.UTC(),
+				Outcome:    store.TriggerSlotCreated,
+				TaskID:     taskID,
+				RecordedAt: now,
+			})
+			if serr != nil {
+				return serr
+			}
+			if !inserted {
+				return ErrTriggerSlotEvaluated
+			}
+		}
 		if in.IdempotencyKey != "" {
 			rec := &store.IdempotencyRecord{
 				ID:          "ir-" + taskID,
@@ -237,9 +271,25 @@ func (s *Service) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, er
 			}
 			task.IdempotencyRecordID = rec.ID
 		}
-		return tx.Tasks().Insert(ctx, task)
+		if err := tx.Tasks().Insert(ctx, task); err != nil {
+			return err
+		}
+		if in.ScheduleTriggerID != "" && !in.ScheduleWatermark.IsZero() {
+			if err := tx.Triggers().SetState(ctx, &store.TriggerStateRecord{
+				StationID:         rev.StationID,
+				TriggerID:         in.ScheduleTriggerID,
+				LastEvaluatedSlot: in.ScheduleWatermark.UTC(),
+				UpdatedAt:         now,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrTriggerSlotEvaluated) {
+			return nil, err
+		}
 		// A racing submit with the same key may surface as ErrConflict here.
 		if errors.Is(err, store.ErrConflict) {
 			return nil, fmt.Errorf("%w: %s", ErrIdempotencyConflict, err.Error())
@@ -293,6 +343,11 @@ func validateSubmit(in SubmitInput) error {
 	} else if in.Window.End.Before(in.Window.Start) {
 		fields = append(fields, "window: end must be >= start")
 	}
+	hasTrigger := strings.TrimSpace(in.ScheduleTriggerID) != ""
+	hasSlot := !in.ScheduledSlot.IsZero()
+	if hasTrigger != hasSlot {
+		fields = append(fields, "schedule trigger provenance requires both trigger_id and slot")
+	}
 	if len(fields) > 0 {
 		return fmt.Errorf("%w: %s", ErrInvalidRequest, strings.Join(fields, "; "))
 	}
@@ -336,6 +391,12 @@ func canonicalRouting(in SubmitInput, rev *store.StationRevisionRecord) (json.Ra
 	}
 	if len(in.ClientMetadata) > 0 {
 		m["client_metadata"] = in.ClientMetadata
+	}
+	if in.ScheduleTriggerID != "" {
+		m["trigger_id"] = in.ScheduleTriggerID
+		if !in.ScheduledSlot.IsZero() {
+			m["scheduled_slot"] = in.ScheduledSlot.UTC().Format(time.RFC3339Nano)
+		}
 	}
 	return canonicalJSON(m)
 }

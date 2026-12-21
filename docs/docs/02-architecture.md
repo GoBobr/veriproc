@@ -125,6 +125,7 @@ responsibility so you can navigate the source.
 | `internal/publication` | Transport-neutral assignment/result executor for worker processes (no store or HTTP dependency) |
 | `internal/publisher` | Bounded publication worker; resolves each record's archive independently and has no store dependency |
 | `internal/reconciler` | Periodic recovery of stale runs using executor exit markers |
+| `internal/triggers` | Station schedule trigger parsing (seconds-first cron), window derivation, and the daemon scheduler loop with persisted slot watermarks |
 | `internal/cleaner` | Deletion of tasks/runs with working-root cleanup; filtered maintenance clean |
 | `internal/fileops` | Metadata-identity verification and staged publication primitives (atomic copy/move, symlink, directory replacement) |
 | `internal/canonjson` | Deterministic, key-sorted JSON used for fingerprint hashing |
@@ -137,6 +138,14 @@ responsibility so you can navigate the source.
 
 The three `main` packages live under `cmd/`: `cmd/veriprocd`, `cmd/veriproc`, and
 `cmd/veriproc-console`.
+
+The daemon runs a trigger scheduler loop alongside the dispatcher, reconciler, publisher,
+and sweeper. For each due slot of a station-declared `triggers` entry it creates a normal
+task through the task service (including stations with no inputs), using the slot-derived
+window, station revision, and optional trigger args/env. Slot idempotency on
+`(station_id, trigger_id, slot)`, watermarks, and skipped-overlap outcomes are persisted
+in `trigger_state` and `trigger_slots`; triggered runs also receive
+`VERIPROC_TRIGGER_ID` and `VERIPROC_TRIGGER_SLOT` in their runtime environment.
 
 ## 2.5 Technology
 

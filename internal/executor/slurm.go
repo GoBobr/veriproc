@@ -424,6 +424,12 @@ func runtimeEnv(desc JobDescription) [][2]string {
 	if desc.JobOrderPath != "" {
 		env = append(env, [2]string{"VERIPROC_JOBORDER_PATH", desc.JobOrderPath})
 	}
+	if desc.ScheduleTriggerID != "" {
+		env = append(env, [2]string{"VERIPROC_TRIGGER_ID", desc.ScheduleTriggerID})
+		if !desc.ScheduledSlot.IsZero() {
+			env = append(env, [2]string{"VERIPROC_TRIGGER_SLOT", desc.ScheduledSlot.UTC().Format(time.RFC3339)})
+		}
+	}
 	return env
 }
 

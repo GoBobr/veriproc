@@ -60,6 +60,8 @@ type taskWire struct {
 	CanonicalRunRef     *string           `json:"canonical_run_ref"`
 	Parent              *tasks.Parent     `json:"parent,omitempty"`
 	SplitGroupID        string            `json:"split_group_id,omitempty"`
+	TriggerID           string            `json:"trigger_id,omitempty"`
+	ScheduledSlot       *time.Time        `json:"scheduled_slot,omitempty"`
 }
 
 type submitResponse struct {
@@ -248,6 +250,13 @@ func toWire(t *store.TaskRecord) taskWire {
 	}
 	if t.SplitGroupID != "" {
 		w.SplitGroupID = t.SplitGroupID
+	}
+	if t.TriggerID != "" {
+		w.TriggerID = t.TriggerID
+	}
+	if t.ScheduledSlot.Valid {
+		slot := t.ScheduledSlot.Time.UTC()
+		w.ScheduledSlot = &slot
 	}
 	return w
 }

@@ -31,7 +31,12 @@ type TaskRecord struct {
 	// created from task-out.yaml `inputs:` entries: a JSON array of
 	// {file_type, files}. Consumed by manifest resolution for inputs declared
 	// `source: upstream`. Nil for regular tasks.
-	DeclaredInputs   json.RawMessage
+	DeclaredInputs json.RawMessage
+	// TriggerID and ScheduledSlot record schedule-trigger provenance for
+	// trigger-created tasks. Zero values mean the task was not created by a
+	// schedule trigger.
+	TriggerID        string
+	ScheduledSlot    sql.NullTime
 	SubmissionOrigin string // "client" | "backend"
 	State            string
 	FailureSummary   string
@@ -87,8 +92,9 @@ func (r *TaskRepo) Insert(ctx context.Context, t *TaskRecord) error {
 			declared_inputs,
 			submission_origin, state,
 			failure_summary, latest_retry_index, canonical_retry_index,
-			idempotency_record_id, created_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			idempotency_record_id, created_at, completed_at,
+			trigger_id, scheduled_slot
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.TaskID, t.SchemaVersion,
 		t.DestinationStationID,
 		t.WindowStart.UTC(), t.WindowEnd.UTC(),
@@ -99,6 +105,7 @@ func (r *TaskRepo) Insert(ctx context.Context, t *TaskRecord) error {
 		t.SubmissionOrigin, t.State,
 		nullStr(t.FailureSummary), nullableInt(t.LatestRetryIndex), nullableInt(t.CanonicalRetryIndex),
 		nullStr(t.IdempotencyRecordID), t.CreatedAt.UTC(), nullTime(t.CompletedAt),
+		nullStr(t.TriggerID), nullTime(t.ScheduledSlot),
 	)
 	if err != nil {
 		if r.dialect.IsUniqueViolation(err) {
@@ -373,7 +380,8 @@ const taskSelectColumns = `SELECT
 	canonical_retry_index,
 	COALESCE(idempotency_record_id, ''),
 	created_at, completed_at,
-	join_arrival_count`
+	join_arrival_count,
+	COALESCE(trigger_id, ''), scheduled_slot`
 
 // rowScanner abstracts *sql.Row and *sql.Rows for shared scan logic.
 type rowScanner interface {
@@ -402,6 +410,7 @@ func scanTask(s rowScanner) (*TaskRecord, error) {
 		&t.IdempotencyRecordID,
 		&t.CreatedAt, &t.CompletedAt,
 		&t.JoinArrivalCount,
+		&t.TriggerID, &t.ScheduledSlot,
 	); err != nil {
 		return nil, err
 	}

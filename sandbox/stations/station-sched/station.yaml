@@ -1,0 +1,33 @@
+station_id: statSched
+station_name: Scheduled watcher example
+schema_version: veriproc.station/v1
+description: |
+  Minimal scheduled station demonstrating daemon-side cron triggers. It has no
+  inputs or outputs and writes task-out.yaml (plus a small observation file) to
+  drive statA over a fixed sandbox fixture window. The daemon creates one task
+  per trigger slot; manual runs remain possible with `veriproc submit`.
+
+execution:
+  mode: local
+  executable: ./scripts/run.sh
+
+joborder:
+  format: none
+
+inputs: []
+outputs: []
+
+downstream:
+  - station_id: statA
+    mode: task_out
+
+triggers:
+  - id: fixture-demo
+    # Six seconds-first fields, UTC: every 10 seconds.
+    schedule: "*/10 * * * * *"
+    force: true
+    concurrency: skip
+    missed: skip
+    args: ["2025-07-03T11:09:30Z", "2025-07-03T11:10:30Z"]
+    env:
+      WATCHER_MODE: scheduled

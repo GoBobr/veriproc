@@ -88,17 +88,20 @@ func (s *Service) ConfigView(ctx context.Context, stationID string) (*ConfigView
 	if err := unmarshalInto(doc, "rolling_folders", rec.RollingFolders); err != nil {
 		return nil, err
 	}
+	if err := unmarshalInto(doc, "triggers", rec.DeclaredTriggers); err != nil {
+		return nil, err
+	}
 
 	resolved := resolveConfigDoc(doc, s.configDefinitions)
 	redactSecrets(resolved, s.configEnv)
 
 	out := &ConfigView{
-		StationID:      rec.StationID,
-		StationName:    rec.StationName,
-		ContentHash:    rec.ContentHash,
-		SchemaVersion:  rec.SchemaVersion,
-		EffectiveAt:    rec.EffectiveAt,
-		Config:         resolved,
+		StationID:     rec.StationID,
+		StationName:   rec.StationName,
+		ContentHash:   rec.ContentHash,
+		SchemaVersion: rec.SchemaVersion,
+		EffectiveAt:   rec.EffectiveAt,
+		Config:        resolved,
 	}
 	yamlBytes, err := yaml.Marshal(resolved)
 	if err != nil {

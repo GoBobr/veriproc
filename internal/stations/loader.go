@@ -17,6 +17,7 @@ import (
 
 	"github.com/gobobr/veriproc/internal/envexpand"
 	"github.com/gobobr/veriproc/internal/store"
+	"github.com/gobobr/veriproc/internal/triggers"
 	"gopkg.in/yaml.v3"
 )
 
@@ -37,6 +38,7 @@ type Definition struct {
 	Outputs        OutputDefinitions   `yaml:"outputs,omitempty" json:"outputs,omitempty"`
 	Downstream     []DownstreamTarget  `yaml:"downstream,omitempty" json:"downstream,omitempty"`
 	RollingFolders map[string][]string `yaml:"rolling_folders,omitempty" json:"rolling_folders,omitempty"`
+	Triggers       []triggers.Trigger  `yaml:"triggers,omitempty" json:"triggers,omitempty"`
 }
 
 // Execution describes how to invoke the station workload.
@@ -453,6 +455,7 @@ func SpecFromDefinition(def Definition) (Spec, error) {
 		Outputs:        []OutputDefinition(def.Outputs),
 		Downstream:     def.Downstream,
 		RollingFolders: def.RollingFolders,
+		Triggers:       def.Triggers,
 	}, nil
 }
 
@@ -557,6 +560,9 @@ func normalizeDefinition(def Definition) Definition {
 		def.Downstream[i].StationID = strings.TrimSpace(def.Downstream[i].StationID)
 		def.Downstream[i].JoinID = strings.TrimSpace(def.Downstream[i].JoinID)
 		def.Downstream[i].Mode = strings.TrimSpace(strings.ToLower(def.Downstream[i].Mode))
+	}
+	for i := range def.Triggers {
+		def.Triggers[i] = triggers.NormalizeTrigger(def.Triggers[i])
 	}
 	for i := range def.Outputs {
 		if def.Outputs[i].Publish != nil {
@@ -730,6 +736,16 @@ func validateDefinition(def Definition) error {
 		if out.Name == "" && out.Pattern == "" && out.FileType == "" {
 			return errors.New("output must define file_type, name, or pattern")
 		}
+	}
+	seenTriggers := map[string]bool{}
+	for _, tr := range def.Triggers {
+		if err := triggers.ValidateTrigger(tr); err != nil {
+			return err
+		}
+		if seenTriggers[tr.ID] {
+			return fmt.Errorf("duplicate trigger id %q", tr.ID)
+		}
+		seenTriggers[tr.ID] = true
 	}
 	for _, down := range def.Downstream {
 		if down.StationID == "" {

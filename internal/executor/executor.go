@@ -84,6 +84,11 @@ type JobDescription struct {
 	// SplitGroupID is the split-group this run belongs to, if any. Exposed
 	// to the workload as VERIPROC_SPLIT_GROUP_ID (empty string → not set).
 	SplitGroupID string
+	// ScheduleTriggerID and ScheduledSlot identify a run created by a station
+	// schedule trigger. Exposed as VERIPROC_TRIGGER_ID and
+	// VERIPROC_TRIGGER_SLOT when set; omitted for non-triggered runs.
+	ScheduleTriggerID string
+	ScheduledSlot     time.Time
 }
 
 // ResourceRequest captures scheduler resource requirements for one run.

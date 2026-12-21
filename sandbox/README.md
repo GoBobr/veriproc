@@ -21,7 +21,9 @@ sandbox/
     ├── station-c/   statC  fan-out splitter: produces 10 SCE_2__MICROBIG_ granules,
     │                        publishes to micro-ra and declares 10 statD tasks in task-out.yaml
     ├── station-d/   statD  parallel worker: processes one granule -> SCE_2__PROCBIG__
-    └── station-e/   statE  fan-in aggregator: collects available PROCBIG -> SCE_2__FINAL____
+    ├── station-e/   statE  fan-in aggregator: collects available PROCBIG -> SCE_2__FINAL____
+    └── station-sched/ statSched scheduled watcher: cron trigger, no inputs/outputs,
+                                writes task-out.yaml routing statA over fixtures
 ```
 
 ## Build
@@ -87,6 +89,23 @@ The group transitions through `open` -> `aggregating` (once all 10 tasks have be
 Once all 10 station-D members have reached a terminal state, the backend evaluates the closed split group. When readiness finds at least one canonical member, it submits the descriptor-declared aggregation station (`statE`) idempotently; failed members are excluded under the sandbox's partial-aggregation policy.
 
 Station-E uses `window_match: overlaps` with the full 15-minute window, so the classical matcher selects available `SCE_2__PROCBIG__` granules from the `micro-ra` archive (one winner per 90-second interval group) and writes the aggregated `SCE_2__FINAL____` product to `proc-ra`.
+
+### Scheduled watcher (station triggers)
+
+`statSched` has no inputs or outputs and declares a seconds-resolution trigger
+(`*/10 * * * * *`) with trigger args/env. Shortly after daemon startup it should create
+one task per 10-second slot. Each run receives `VERIPROC_TRIGGER_ID` and
+`VERIPROC_TRIGGER_SLOT`, writes `trigger-observation.txt`, and emits `task-out.yaml`
+routing `statA` over the fixed fixture window `2025-07-03T11:09:30Z..11:10:30Z`.
+Repeated slots reuse the same downstream key/window so only one `statA` task is created.
+
+```bash
+./bin/veriproc task list --station statSched
+./bin/veriproc task list --station statA
+./bin/veriproc station get statSched   # includes the declared triggers
+```
+
+Stop the daemon when you have seen the scheduled task and downstream chain.
 
 ### Inspect state
 

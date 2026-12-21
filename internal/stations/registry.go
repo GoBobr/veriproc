@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/gobobr/veriproc/internal/store"
+	"github.com/gobobr/veriproc/internal/triggers"
 )
 
 // ErrUnknownStation is returned when the supplied station_id cannot be
@@ -61,6 +62,7 @@ type Spec struct {
 	Outputs        []OutputDefinition
 	Downstream     []DownstreamTarget
 	RollingFolders map[string][]string
+	Triggers       []triggers.Trigger
 }
 
 // Registry is the in-memory Resolver.
@@ -133,6 +135,11 @@ func (r *Registry) Seed(ctx context.Context, s *store.Store, specs ...Spec) erro
 			b, _ := json.Marshal(sp.JobOrder)
 			declaredJobOrder = string(b)
 		}
+		declaredTriggers := ""
+		if len(sp.Triggers) > 0 {
+			b, _ := json.Marshal(sp.Triggers)
+			declaredTriggers = string(b)
+		}
 		rec := &store.StationRevisionRecord{
 			RevisionID:         fmt.Sprintf("rev-%s-%s", sp.StationID, shortHash(sp.ContentHash)),
 			StationID:          sp.StationID,
@@ -145,6 +152,7 @@ func (r *Registry) Seed(ctx context.Context, s *store.Store, specs ...Spec) erro
 			RollingFolders:     rollingFolders,
 			DeclaredExecution:  declaredExecution,
 			DeclaredJobOrder:   declaredJobOrder,
+			DeclaredTriggers:   declaredTriggers,
 		}
 		r.mu.Lock()
 		if existing, ok := r.byID[sp.StationID]; ok {

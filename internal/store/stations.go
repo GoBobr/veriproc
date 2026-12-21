@@ -41,6 +41,9 @@ type StationRevisionRecord struct {
 	// DeclaredJobOrder is a JSON-encoded stations.JobOrderConfig.
 	// Empty string means no joborder config declared (defaults apply at runtime).
 	DeclaredJobOrder string
+	// DeclaredTriggers is a JSON-encoded []stations.Trigger.
+	// Empty string means no schedule triggers declared.
+	DeclaredTriggers string
 }
 
 // StationRevisionRepo persists station revisions.
@@ -61,12 +64,13 @@ func (r *StationRevisionRepo) Insert(ctx context.Context, rec *StationRevisionRe
 		INSERT INTO station_revisions
 			(revision_id, station_id, content_hash, schema_version, station_name, effective_at, created_at,
 			 declared_inputs, declared_outputs, declared_downstream, publication_policy, rolling_folders,
-			 declared_execution, declared_joborder)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 declared_execution, declared_joborder, declared_triggers)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.RevisionID, rec.StationID, rec.ContentHash, rec.SchemaVersion,
 		rec.StationName, rec.EffectiveAt.UTC(), rec.CreatedAt.UTC(),
 		rec.DeclaredInputs, rec.DeclaredOutputs, rec.DeclaredDownstream,
-		rec.PublicationPolicy, rec.RollingFolders, rec.DeclaredExecution, rec.DeclaredJobOrder)
+		rec.PublicationPolicy, rec.RollingFolders, rec.DeclaredExecution, rec.DeclaredJobOrder,
+		rec.DeclaredTriggers)
 	if err != nil {
 		if r.dialect.IsUniqueViolation(err) {
 			return fmt.Errorf("%w: station_revision station_id=%s hash=%s",
@@ -93,8 +97,8 @@ func (r *StationRevisionRepo) Upsert(ctx context.Context, rec *StationRevisionRe
 		INSERT INTO station_revisions
 			(revision_id, station_id, content_hash, schema_version, station_name, effective_at, created_at,
 			 declared_inputs, declared_outputs, declared_downstream, publication_policy, rolling_folders,
-			 declared_execution, declared_joborder)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 declared_execution, declared_joborder, declared_triggers)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(revision_id) DO UPDATE SET
 			station_name        = excluded.station_name,
 			declared_inputs     = excluded.declared_inputs,
@@ -103,11 +107,13 @@ func (r *StationRevisionRepo) Upsert(ctx context.Context, rec *StationRevisionRe
 			publication_policy  = excluded.publication_policy,
 			rolling_folders     = excluded.rolling_folders,
 			declared_execution  = excluded.declared_execution,
-			declared_joborder   = excluded.declared_joborder`,
+			declared_joborder   = excluded.declared_joborder,
+			declared_triggers   = excluded.declared_triggers`,
 		rec.RevisionID, rec.StationID, rec.ContentHash, rec.SchemaVersion,
 		rec.StationName, rec.EffectiveAt.UTC(), rec.CreatedAt.UTC(),
 		rec.DeclaredInputs, rec.DeclaredOutputs, rec.DeclaredDownstream,
-		rec.PublicationPolicy, rec.RollingFolders, rec.DeclaredExecution, rec.DeclaredJobOrder)
+		rec.PublicationPolicy, rec.RollingFolders, rec.DeclaredExecution, rec.DeclaredJobOrder,
+		rec.DeclaredTriggers)
 	return err
 }
 
@@ -119,14 +125,14 @@ func (r *StationRevisionRepo) Get(ctx context.Context, revisionID string) (*Stat
 		       COALESCE(declared_inputs, ''), COALESCE(declared_outputs, ''),
 		       COALESCE(declared_downstream, ''), COALESCE(publication_policy, ''),
 		       COALESCE(rolling_folders, ''), COALESCE(declared_execution, ''),
-		       COALESCE(declared_joborder, '')
+		       COALESCE(declared_joborder, ''), COALESCE(declared_triggers, '')
 		FROM station_revisions WHERE revision_id = ?`, revisionID)
 	var rec StationRevisionRecord
 	if err := row.Scan(&rec.RevisionID, &rec.StationID, &rec.ContentHash,
 		&rec.SchemaVersion, &rec.StationName, &rec.EffectiveAt, &rec.CreatedAt,
 		&rec.DeclaredInputs, &rec.DeclaredOutputs, &rec.DeclaredDownstream,
 		&rec.PublicationPolicy, &rec.RollingFolders, &rec.DeclaredExecution,
-		&rec.DeclaredJobOrder); err != nil {
+		&rec.DeclaredJobOrder, &rec.DeclaredTriggers); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}

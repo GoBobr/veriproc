@@ -35,6 +35,7 @@ import (
 	"github.com/gobobr/veriproc/internal/policy"
 	"github.com/gobobr/veriproc/internal/stations"
 	"github.com/gobobr/veriproc/internal/store"
+	"github.com/gobobr/veriproc/internal/triggers"
 )
 
 // Sentinel errors. Package-level so HTTP handlers can map them to API codes.
@@ -251,7 +252,17 @@ func (s *Service) PrepareRun(ctx context.Context, taskID string) (*store.RunReco
 		}
 		return nil, fmt.Errorf("%w: %w", ErrFatalPrepare, err)
 	}
-	fingerprintValue := computeFingerprint(rev, manifest, task.Force, task.WindowStart, task.WindowEnd)
+	// Trigger parameters are resolved and frozen into the execution context
+	// during run preparation so they participate in the processing
+	// fingerprint. Non-triggered runs omit the trigger block entirely and keep
+	// their existing fingerprint payload unchanged.
+	runCtx := s.buildRunContext(run, task, rev, "")
+	triggerArgs, triggerEnv, terr := s.resolveTriggerExecution(rev, task, runCtx)
+	if terr != nil {
+		_ = os.RemoveAll(workingRoot)
+		return nil, fmt.Errorf("%w: %w", ErrFatalPrepare, terr)
+	}
+	fingerprintValue := computeFingerprint(rev, manifest, task.Force, task.WindowStart, task.WindowEnd, task.TriggerID, task.ScheduledSlot, triggerArgs, triggerEnv)
 
 	// Spec §3.15: if the fingerprint is already canonically owned and this
 	// run is not forced, fail before creating any DB records or dispatching.
@@ -358,16 +369,25 @@ func (s *Service) Dispatch(ctx context.Context, runID string) (*store.RunRecord,
 		return nil, fmt.Errorf("dispatch: fetch task: %w", err)
 	}
 
+	runCtx := s.buildRunContext(run, task, rev, jobOrderPath)
 	if rev.DeclaredExecution != "" {
 		if jerr := json.Unmarshal([]byte(rev.DeclaredExecution), &execCfg); jerr == nil {
 			executable = execCfg.Executable
 			// Build runtime context and resolve args.
-			runCtx := s.buildRunContext(run, task, rev, jobOrderPath)
 			resolvedArgs, err = stations.ResolveArgs(execCfg.Args, runCtx)
 			if err != nil {
 				return nil, fmt.Errorf("dispatch: resolve execution args: %w", err)
 			}
 		}
+	}
+	triggerArgs, triggerEnv, err := s.resolveTriggerExecution(rev, task, runCtx)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve trigger execution: %w", ErrFatalDispatch, err)
+	}
+	resolvedArgs = append(resolvedArgs, triggerArgs...)
+	mergedEnv := cloneStringMap(s.executionEnv)
+	for k, v := range triggerEnv {
+		mergedEnv[k] = v
 	}
 
 	runRef := fmt.Sprintf("%s/r%d", run.TaskID, run.RetryIndex)
@@ -402,10 +422,12 @@ func (s *Service) Dispatch(ctx context.Context, runID string) (*store.RunRecord,
 			User:       execCfg.Container.User,
 			Entrypoint: execCfg.Container.Entrypoint,
 		},
-		Environment:      cloneStringMap(s.executionEnv),
-		SplitGroupID:     task.SplitGroupID,
-		StationConfigDir: filepath.Dir(executable),
-		InstanceRoot:     s.instanceRoot,
+		Environment:       mergedEnv,
+		SplitGroupID:      task.SplitGroupID,
+		StationConfigDir:  filepath.Dir(executable),
+		InstanceRoot:      s.instanceRoot,
+		ScheduleTriggerID: task.TriggerID,
+		ScheduledSlot:     taskScheduledSlot(task),
 	}
 	exec, err := s.execRegistry.Resolve(desc.Mode)
 	if err != nil {
@@ -1713,6 +1735,78 @@ func cloneStringSliceMap(in map[string][]string) map[string][]string {
 	return out
 }
 
+// resolveTriggerExecution resolves trigger args/env from the frozen station
+// revision snapshot for a trigger-created task. Non-triggered tasks return
+// empty parameters and no error.
+func (s *Service) resolveTriggerExecution(rev *store.StationRevisionRecord, task *store.TaskRecord, runCtx map[string]any) ([]string, map[string]string, error) {
+	if task == nil || task.TriggerID == "" {
+		return nil, nil, nil
+	}
+	if rev == nil || rev.DeclaredTriggers == "" {
+		return nil, nil, fmt.Errorf("task trigger %q not found in station revision", task.TriggerID)
+	}
+	var trigs []triggers.Trigger
+	if err := json.Unmarshal([]byte(rev.DeclaredTriggers), &trigs); err != nil {
+		return nil, nil, fmt.Errorf("parse declared triggers: %w", err)
+	}
+	var found *triggers.Trigger
+	for i := range trigs {
+		if trigs[i].ID == task.TriggerID {
+			found = &trigs[i]
+			break
+		}
+	}
+	if found == nil {
+		return nil, nil, fmt.Errorf("trigger %q not found in station revision", task.TriggerID)
+	}
+	args, err := stations.ResolveArgs(found.Args, runCtx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve trigger args: %w", err)
+	}
+	env := make(map[string]string, len(found.Env))
+	keys := make([]string, 0, len(found.Env))
+	for k := range found.Env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v, rerr := stations.ResolveString(found.Env[k], runCtx)
+		if rerr != nil {
+			return nil, nil, fmt.Errorf("resolve trigger env %q: %w", k, rerr)
+		}
+		sv, ok := envScalarString(v)
+		if !ok {
+			return nil, nil, fmt.Errorf("resolve trigger env %q: non-scalar value %T", k, v)
+		}
+		env[k] = sv
+	}
+	return args, env, nil
+}
+
+func envScalarString(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case bool:
+		return fmt.Sprintf("%t", x), true
+	case int:
+		return fmt.Sprintf("%d", x), true
+	case int64:
+		return fmt.Sprintf("%d", x), true
+	case float64:
+		return fmt.Sprintf("%v", x), true
+	default:
+		return "", false
+	}
+}
+
+func taskScheduledSlot(task *store.TaskRecord) time.Time {
+	if task != nil && task.ScheduledSlot.Valid {
+		return task.ScheduledSlot.Time.UTC()
+	}
+	return time.Time{}
+}
+
 // computeFingerprint hashes the canonical JSON of {station_revision_id,
 // manifest summary, task window, force, resolved_execution_args, declared_joborder}.
 // Spec §3.15 requires the fingerprint to be a deterministic function of the
@@ -1722,7 +1816,7 @@ func cloneStringSliceMap(in map[string][]string) map[string][]string {
 // a shared parent product). Resolved execution args and joborder configuration
 // are included because they capture resolved context values (e.g., instance
 // definitions) that affect processing.
-func computeFingerprint(rev *store.StationRevisionRecord, m *store.ManifestRecord, force bool, windowStart, windowEnd time.Time) string {
+func computeFingerprint(rev *store.StationRevisionRecord, m *store.ManifestRecord, force bool, windowStart, windowEnd time.Time, triggerID string, scheduledSlot sql.NullTime, triggerArgs []string, triggerEnv map[string]string) string {
 	entries := make([]any, 0, len(m.Entries))
 	for _, e := range m.Entries {
 		entries = append(entries, map[string]any{
@@ -1741,6 +1835,26 @@ func computeFingerprint(rev *store.StationRevisionRecord, m *store.ManifestRecor
 		"force":                         force,
 		"declared_execution":            rev.DeclaredExecution,
 		"declared_joborder":             rev.DeclaredJobOrder,
+	}
+	if triggerID != "" {
+		args := triggerArgs
+		if args == nil {
+			args = []string{}
+		}
+		env := triggerEnv
+		if env == nil {
+			env = map[string]string{}
+		}
+		slot := ""
+		if scheduledSlot.Valid {
+			slot = scheduledSlot.Time.UTC().Format(time.RFC3339)
+		}
+		payload["trigger"] = map[string]any{
+			"trigger_id":     triggerID,
+			"scheduled_slot": slot,
+			"args":           args,
+			"env":            env,
+		}
 	}
 	raw, err := canonjson.Marshal(payload)
 	if err != nil {

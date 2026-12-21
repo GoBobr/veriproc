@@ -33,6 +33,7 @@ import (
 	"github.com/gobobr/veriproc/internal/stations"
 	"github.com/gobobr/veriproc/internal/store"
 	"github.com/gobobr/veriproc/internal/tasks"
+	"github.com/gobobr/veriproc/internal/triggers"
 	"github.com/gobobr/veriproc/internal/version"
 )
 
@@ -186,6 +187,7 @@ func run(args []string) error {
 		NotifyGroupComplete: buildGroupCompleteNotifier(st, taskSvc, groupSvc, registry, logger),
 	})
 	dispatcher := runs.NewDispatcher(runsSvc, 250*time.Millisecond, logger)
+	triggerScheduler := newTriggerScheduler(st, registry, taskSvc, logger)
 	reconcilerSvc := reconciler.New(reconciler.Config{
 		Store:          st,
 		Runs:           runsSvc,
@@ -260,6 +262,9 @@ func run(args []string) error {
 		}
 	}()
 
+	// Station schedule triggers: create ordinary tasks on due cron slots.
+	go triggerScheduler.Run(dispatcherCtx)
+
 	// M6: idempotency-record sweeper. Runs hourly; safe to omit when no
 	// idempotency records are written.
 	go func() {
@@ -315,6 +320,32 @@ func run(args []string) error {
 	}
 	logger.Info().Msg("veriprocd stopped cleanly")
 	return nil
+}
+
+func newTriggerScheduler(st *store.Store, resolver triggers.StationSource, taskSvc *tasks.Service, logger zerolog.Logger) *triggers.Service {
+	return triggers.New(triggers.Config{
+		Store:    st,
+		Stations: resolver,
+		Logger:   logger,
+		CreateTask: func(ctx context.Context, req triggers.TaskRequest) (*triggers.TaskCreateResult, error) {
+			res, err := taskSvc.Submit(ctx, tasks.SubmitInput{
+				Destination:       tasks.Destination{StationID: req.StationID},
+				Window:            tasks.Window{Start: req.WindowStart, End: req.WindowEnd},
+				Force:             req.Force,
+				ScheduleTriggerID: req.TriggerID,
+				ScheduledSlot:     req.Slot,
+				ScheduleWatermark: req.Watermark,
+				TriggerID:         "schedule:" + req.TriggerID,
+			})
+			if errors.Is(err, tasks.ErrTriggerSlotEvaluated) {
+				return &triggers.TaskCreateResult{Duplicate: true}, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			return &triggers.TaskCreateResult{TaskID: res.Task.TaskID}, nil
+		},
+	})
 }
 
 func buildExecutorRegistry(cfg config.ExecutorConfig, logger zerolog.Logger) (*executor.Registry, error) {

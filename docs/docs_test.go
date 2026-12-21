@@ -14,6 +14,7 @@ import (
 	"github.com/gobobr/veriproc/internal/accessprofile"
 	"github.com/gobobr/veriproc/internal/config"
 	"github.com/gobobr/veriproc/internal/console"
+	"github.com/gobobr/veriproc/internal/stations"
 )
 
 func readDoc(t *testing.T, name string) string {
@@ -160,4 +161,40 @@ func readSource(t *testing.T, rel string) string {
 		t.Fatalf("read source %s: %v", rel, err)
 	}
 	return string(b)
+}
+
+// TestDocumentedTriggerConfigurationLoads extracts the triggers example from
+// the stations guide and asserts it validates as part of a station definition.
+func TestDocumentedTriggerConfigurationLoads(t *testing.T) {
+	doc := readDoc(t, "06-stations.md")
+	section := strings.Index(doc, "### Schedule triggers")
+	if section < 0 {
+		t.Fatal("Schedule triggers section not found in 06-stations.md")
+	}
+	rest := doc[section:]
+	open := strings.Index(rest, "```yaml")
+	if open < 0 {
+		t.Fatal("trigger example code fence not found")
+	}
+	rest = rest[open+len("```yaml"):]
+	close := strings.Index(rest, "```")
+	if close < 0 {
+		t.Fatal("trigger example code fence not closed")
+	}
+	block := strings.TrimSpace(rest[:close])
+	stationYAML := "station_id: watcher\nstation_name: watcher\nschema_version: veriproc.station/v1\njoborder:\n  format: none\n" + block
+	path := filepath.Join(t.TempDir(), "station.yaml")
+	if err := os.WriteFile(path, []byte(stationYAML), 0o600); err != nil {
+		t.Fatalf("write temp station: %v", err)
+	}
+	def, err := stations.ReadDefinition(path, map[string]string{})
+	if err != nil {
+		t.Fatalf("documented trigger example does not parse: %v", err)
+	}
+	if len(def.Triggers) == 0 {
+		t.Fatal("documented trigger example produced no triggers")
+	}
+	if _, err := stations.SpecFromDefinition(def); err != nil {
+		t.Fatalf("documented trigger example does not validate: %v", err)
+	}
 }

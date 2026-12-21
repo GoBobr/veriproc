@@ -112,6 +112,70 @@ downstream:
 | `outputs[]`    | `publish`                               | Optional: `rolling_archive` target and `mode` (`copy`/`move`/`symlink`/`hardlink`). See [Publication modes](#publication-modes).                                                                                                                                                                                                                                                                                                                                                                                    |
 | `downstream[]` | `station_id`                            | Stations to route to on canonical success.                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
+### Schedule triggers
+
+A station may declare time-based `triggers` so the daemon creates tasks on a cron
+schedule; no host crontab or CLI call is needed. Triggers are part of the station
+definition and station revision, so editing them requires a daemon restart like any other
+station edit.
+
+```yaml
+triggers:
+  - id: daily-scan                # unique within the station
+    schedule: "0 0 16 * * *"      # 6-field seconds-first UTC cron
+    window:                       # optional generic window rule
+      span: 336h                  # 14 days
+      end_offset: 24h             # ending 24h before the slot
+    force: true                   # optional, default true
+    concurrency: skip             # skip (default) | allow
+    missed: skip                  # skip (default) | once
+    args: ["--soft"]              # appended after execution.args
+    env:                          # merged over instance execution_env
+      SCAN_MODE: scheduled
+```
+
+- **Schedule grammar:** evaluated in UTC. Six whitespace-separated fields are ordered
+  `seconds minutes hours day-of-month month day-of-week`; five fields are accepted as the
+  standard minute/hour/day-of-month/month/day-of-week form with seconds set to zero.
+  Wildcards, lists, ranges, and steps are supported. The finest resolution is one slot
+  per second.
+- **Task window:** when `window` is omitted, the task window is the interval from the
+  previous schedule slot to the current slot. When `window` is declared, the window is
+  `[slot - end_offset - span, slot - end_offset)`. All bounds are UTC at second
+  resolution.
+- **`force`:** defaults to `true`, which bypasses the duplicate-fingerprint guard during
+  run preparation. It never bypasses trigger slot idempotency: each
+  `(station_id, trigger_id, slot)` creates at most one task.
+- **`concurrency`:** `skip` (default) records the slot as skipped when an earlier task
+  from the same trigger is still active; `allow` creates concurrent tasks.
+- **`missed`:** `skip` (default) discards slots missed during daemon downtime or station
+  pause and waits for the next slot; `once` creates one task for the most recent missed
+  slot. Freshly loaded triggers initialize their watermark without backfilling history.
+  Paused stations skip due slots and advance their watermark.
+- **`args` / `env`:** trigger args are appended after `execution.args`; trigger env
+  entries override `execution_env` for that trigger's runs. Keys using the reserved
+  `VERIPROC_` prefix are rejected. Values follow station context resolution and are
+  included in the processing fingerprint.
+- **Runtime variables:** triggered runs receive `VERIPROC_TRIGGER_ID` and
+  `VERIPROC_TRIGGER_SLOT` (RFC 3339 UTC slot timestamp); non-triggered runs do not.
+- **Visibility:** triggered task summaries/details include `trigger_id` and
+  `scheduled_slot`; the station config endpoint includes the validated `triggers` list.
+
+A watcher-style station typically declares `inputs: []`, `outputs: []`,
+`joborder.format: none`, `downstream: mode task_out`, and triggers with a lookback window:
+
+```yaml
+triggers:
+  - id: daily-lookback
+    schedule: "0 0 16 * * *"
+    window: { span: 336h, end_offset: 24h }
+  - id: realtime
+    schedule: "30 9,21 * * * *"
+    window: { span: 24h }
+```
+
+Manual scans remain ordinary task submissions (`veriproc submit --station watch ...`).
+
 ### Input window-match rules
 
 | Value                                       | Selects inputs that…                            |
@@ -578,5 +642,5 @@ folder that comes back.
 4. Pick a `joborder.format` and the `include` fields your algorithm expects.
 5. Declare `outputs[]`, with `publish` if outputs should land back in a rolling archive.
 6. Declare `downstream[]` if the station feeds others.
-7. Restart the daemon (stations are loaded at startup) and verify with
-   `veriproc station list`.
+7. Optionally declare `triggers[]` for time-based execution, then restart the daemon
+   (stations are loaded at startup) and verify with `veriproc station list`.

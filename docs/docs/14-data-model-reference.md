@@ -8,11 +8,11 @@ The normative persistence behavior requirements (identity models, immutability, 
 
 - **Primary key:** `task_id`
 - **Required fields:** task_id; destination station_id; processing-window start/end; creation timestamp; force flag; routing content (or normalized equivalent); current task summary state; submission origin (client-submitted vs backend-created).
-- **Optional fields:** parent task id; parent run task id + retry index; split-group id; priority; client metadata; idempotency record reference; latest run retry index; canonical run retry index; failure-summary projection; completion timestamp.
+- **Optional fields:** parent task id; parent run task id + retry index; split-group id; priority; client metadata; idempotency record reference; latest run retry index; canonical run retry index; failure-summary projection; completion timestamp; schedule trigger provenance (`trigger_id`, `scheduled_slot`).
 - **Uniqueness:** unique `task_id`; unique derived downstream-creation key when deterministic downstream ids are used; unique idempotency (scope, key) resolution to one task result.
 - **Indexes:** destination station_id; window start/end; task state; creation timestamp; parent task id; parent run (task_id, retry_index); split-group id; canonical run retry index.
 - **Retention:** audit records; no physical deletion while referenced by runs, provenance, artifacts, split groups, or deduplication records. Archival/tombstoning allowed if queryability and referential integrity are preserved.
-- **Implementation status:** implemented as per the required model; downstream-creation idempotency is enforced at the application layer rather than by a derived-id uniqueness constraint.
+- **Implementation status:** implemented as per the required model; downstream-creation idempotency is enforced at the application layer rather than by a derived-id uniqueness constraint. Migration `0007_schedule_triggers.sql` adds nullable `trigger_id` and `scheduled_slot` columns for trigger-created tasks.
 
 ## task_history_entries
 
@@ -36,11 +36,11 @@ The normative persistence behavior requirements (identity models, immutability, 
 
 - **Primary key:** `station_revision_id`.
 - **Required fields:** station revision id; station id; station_name; station schema version; immutable content hash; publication/effective timestamp; validation status.
-- **Optional fields:** source commit; label; full validated document; execution image identity; split-group policy summary; input/output definition summaries.
+- **Optional fields:** source commit; label; full validated document; execution image identity; split-group policy summary; input/output definition summaries; frozen trigger declarations (`declared_triggers`).
 - **Uniqueness:** unique `station_revision_id`; unique `(station_id, content_hash)`; deployment-wide unique active `station_id` and `station_name`.
 - **Indexes:** station id; station_name; content hash; effective timestamp.
 - **Retention:** a revision referenced by a run stays queryable for that run's retention period.
-- **Implementation status:** the implemented table has no `validation_status` column; the `station_name`, `content_hash`, and `effective_at` indexes and deployment-wide uniqueness of active station id/name beyond `(station_id, content_hash)` are not present (Known Issue).
+- **Implementation status:** the implemented table has no `validation_status` column; the `station_name`, `content_hash`, and `effective_at` indexes and deployment-wide uniqueness of active station id/name beyond `(station_id, content_hash)` are not present (Known Issue). Migration `0007_schedule_triggers.sql` adds `declared_triggers` to freeze the station's trigger snapshot with each revision.
 
 ## instance_configuration_revisions
 
@@ -157,6 +157,22 @@ The normative persistence behavior requirements (identity models, immutability, 
 - **Indexes:** scope+key; request fingerprint; expiration; task id.
 - **Implementation status:** implemented with scope, key, request hash, task reference, timestamps and expiry, `UNIQUE(scope, key)` and an expiry sweep; `operation_type` and `result status` columns and `request_hash`/`expires_at` indexes are omitted.
 
+## trigger_state
+
+- **Primary key:** `(station_id, trigger_id)`.
+- **Required fields:** station id; trigger id; last evaluated slot timestamp; updated timestamp.
+- **Uniqueness:** one watermark per station trigger.
+- **Implementation status:** added by migration `0007_schedule_triggers.sql`. Used by the daemon scheduler for missed-slot handling, first-observation initialization, and restart idempotency.
+
+## trigger_slots
+
+- **Primary key:** `(station_id, trigger_id, slot)`.
+- **Required fields:** station id; trigger id; slot timestamp; outcome (`created` or `skipped_overlap`); recorded timestamp.
+- **Optional fields:** created task id for `created` outcomes.
+- **Uniqueness:** one outcome per station trigger slot; task creation, slot insertion, and watermark advance commit atomically.
+- **Indexes:** task id.
+- **Implementation status:** added by migration `0007_schedule_triggers.sql`. Slot rows prevent duplicate task creation across restarts and record overlap skips; task deletion does not re-fire an already evaluated slot.
+
 ## processing_fingerprint fields/records
 
 - **Storage:** either `runs.processing_fingerprint` columns (indexed, immutable after computation; populated before dispatch eligibility) or a separate record keyed by fingerprint value with owner reference constrained to one `(task_id, retry_index)`.
@@ -174,3 +190,4 @@ The following tables exist in the implemented store but exceed the target specif
 - `rate_limit_buckets` — API rate-limit accounting.
 - `canonicality_audit` — canonicality ownership change audit, standing in for supersession/promotion history on `deduplication_records`.
 - `join_arrival_count` — tracks independent upstream run contributions that coalesce onto a shared join-mode downstream task.
+- `trigger_state` / `trigger_slots` — station schedule trigger watermarks and evaluated slot ledger (migration `0007_schedule_triggers.sql`).
