@@ -148,6 +148,39 @@ veriproc clean --before 2025-07-01T00:00:00Z --by processing-window --dry-run
 veriproc clean --before 2025-07-01T00:00:00Z --by processing-window --force
 ```
 
+### 11.5.1 Scoped retention
+
+Scoped retention is opt-in per central working-root policy, per station override, and
+per rolling archive (see [Configuration §5.13](05-configuration.md#513-rolling_archives--named-archive-roots)).
+The daemon runs it on `retention.schedule` without creating a synthetic task or run,
+and operators can trigger one sweep on demand:
+
+```bash
+veriproc retention run --dry-run                    # preview all enabled scopes
+veriproc retention run --dry-run --station SCENE-L2 # one station's working roots only
+veriproc retention run --force                      # execute after preview, no prompt
+```
+
+Rolling archive cleanup is opt-in per archive and uses top-level entry mtime; old
+nested files inside a young top-level directory are not independently removed.
+Rolling cleanup removes filesystem bytes only — artifact and publication metadata rows
+stay intact. Working-root retention selects terminal tasks older than the effective
+station period, skips active tasks, purges selected tasks/runs non-cascading so
+unexpired descendants survive (nullable references are cleared), and sweeps only
+unreferenced old directories directly under `working_root_base`. Watcher state outside
+`working_root_base` is never touched.
+
+Deletion uses durable cleanup intents/attempts processed by the daemon cleanup worker;
+inspect the report's `cleanup_intents` and the audit log. If `storage.log_dir` is set,
+`retention.log` records per-item station/task/run or archive/path outcomes (working-root
+lines include `station_id`, `task_id`, `run_id`; archive lines include `archive_id` and
+relative path) plus sweep summaries. Without `log_dir`, summaries go to daemon stdout
+only. A log write failure is reported but never reverses or delays cleanup state.
+
+Staged rollout (recommended): configure policies with `scheduler_enabled: false`, run
+`veriproc retention run --dry-run` and review the report, then run manually with
+`--force`, and only enable the automatic schedule after verification.
+
 ## 11.6 Recovery & reconciliation
 
 VeriProc is designed to survive daemon restarts without duplicating canonical work:
@@ -202,3 +235,6 @@ daemon flips readiness to `not_ready` first, so load balancers drain it before i
   working root holds the durable job order, inputs, outputs, and logs for any run.
   `logs/publication.log` is the control-plane-owned publication audit; `run_out.log`
   and `run_err.log` remain the station process's stdout/stderr.
+- Central retention summaries/errors are structured daemon logs; when
+  `storage.log_dir` is configured, item and sweep outcomes are appended to
+  `retention.log` in that directory.

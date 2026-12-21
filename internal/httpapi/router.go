@@ -13,6 +13,7 @@ import (
 	"github.com/gobobr/veriproc/internal/groups"
 	"github.com/gobobr/veriproc/internal/health"
 	"github.com/gobobr/veriproc/internal/httpapi/apierr"
+	"github.com/gobobr/veriproc/internal/retention"
 	"github.com/gobobr/veriproc/internal/runs"
 	stationssvc "github.com/gobobr/veriproc/internal/stations"
 	"github.com/gobobr/veriproc/internal/tasks"
@@ -35,6 +36,8 @@ type Deps struct {
 	// Cleaner is optional; required to expose destructive maintenance endpoints
 	// (task/run deletion and the time-bounded clean sweep, Spec §6).
 	Cleaner *cleaner.Service
+	// Retention is optional; exposes the on-demand retention maintenance sweep.
+	Retention *retention.Service
 	// Authn enforces bearer-token auth on /api/v1/* (M6). When nil, the API
 	// is open (preserves M0–M5 behavior for tests / local dev).
 	Authn auth.Authenticator
@@ -109,6 +112,11 @@ func NewRouter(d Deps) http.Handler {
 		mux.HandleFunc("DELETE /api/v1/tasks/{task_id}", ch.deleteTask)
 		mux.HandleFunc("DELETE /api/v1/runs/{run_id}", ch.deleteRun)
 		mux.HandleFunc("POST /api/v1/maintenance/clean", ch.clean)
+	}
+
+	if d.Retention != nil {
+		rh := &retentionHandler{svc: d.Retention}
+		mux.HandleFunc("POST /api/v1/maintenance/retention", rh.run)
 	}
 
 	// Catch-all that distinguishes 404 (no route at all) from 405 (route exists

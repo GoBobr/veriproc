@@ -63,6 +63,7 @@ type Spec struct {
 	Downstream     []DownstreamTarget
 	RollingFolders map[string][]string
 	Triggers       []triggers.Trigger
+	Retention      *StationRetention
 }
 
 // Registry is the in-memory Resolver.
@@ -140,6 +141,11 @@ func (r *Registry) Seed(ctx context.Context, s *store.Store, specs ...Spec) erro
 			b, _ := json.Marshal(sp.Triggers)
 			declaredTriggers = string(b)
 		}
+		declaredRetention := ""
+		if sp.Retention != nil {
+			b, _ := json.Marshal(sp.Retention)
+			declaredRetention = string(b)
+		}
 		rec := &store.StationRevisionRecord{
 			RevisionID:         fmt.Sprintf("rev-%s-%s", sp.StationID, shortHash(sp.ContentHash)),
 			StationID:          sp.StationID,
@@ -153,6 +159,7 @@ func (r *Registry) Seed(ctx context.Context, s *store.Store, specs ...Spec) erro
 			DeclaredExecution:  declaredExecution,
 			DeclaredJobOrder:   declaredJobOrder,
 			DeclaredTriggers:   declaredTriggers,
+			DeclaredRetention:  declaredRetention,
 		}
 		r.mu.Lock()
 		if existing, ok := r.byID[sp.StationID]; ok {
@@ -187,6 +194,25 @@ func (r *Registry) Seed(ctx context.Context, s *store.Store, specs ...Spec) erro
 		r.mu.Unlock()
 	}
 	return nil
+}
+
+// RetentionOverrides returns loaded station retention overrides keyed by
+// station_id. Stations without a retention block are omitted.
+func (r *Registry) RetentionOverrides() map[string]StationRetention {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := map[string]StationRetention{}
+	for id, rec := range r.byID {
+		if rec.DeclaredRetention == "" {
+			continue
+		}
+		var ret StationRetention
+		if err := json.Unmarshal([]byte(rec.DeclaredRetention), &ret); err != nil {
+			continue
+		}
+		out[id] = ret
+	}
+	return out
 }
 
 // StationIDs returns the station_ids currently registered (i.e. loaded

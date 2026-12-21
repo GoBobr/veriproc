@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gobobr/veriproc/internal/duration"
 	"github.com/gobobr/veriproc/internal/envexpand"
 	"github.com/gobobr/veriproc/internal/store"
 	"github.com/gobobr/veriproc/internal/triggers"
@@ -39,7 +40,19 @@ type Definition struct {
 	Downstream     []DownstreamTarget  `yaml:"downstream,omitempty" json:"downstream,omitempty"`
 	RollingFolders map[string][]string `yaml:"rolling_folders,omitempty" json:"rolling_folders,omitempty"`
 	Triggers       []triggers.Trigger  `yaml:"triggers,omitempty" json:"triggers,omitempty"`
+	Retention      *StationRetention   `yaml:"retention,omitempty" json:"retention,omitempty"`
 }
+
+// StationRetention overrides working-root retention for tasks destined for
+// this station. Enabled=false opts the station out; Period overrides the
+// central working-root period.
+type StationRetention struct {
+	Enabled *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Period  string `yaml:"period,omitempty" json:"period,omitempty"`
+}
+
+// EnabledValue reports whether the override is enabled (default true).
+func (r *StationRetention) EnabledValue() bool { return r == nil || r.Enabled == nil || *r.Enabled }
 
 // Execution describes how to invoke the station workload.
 type Execution struct {
@@ -456,6 +469,7 @@ func SpecFromDefinition(def Definition) (Spec, error) {
 		Downstream:     def.Downstream,
 		RollingFolders: def.RollingFolders,
 		Triggers:       def.Triggers,
+		Retention:      def.Retention,
 	}, nil
 }
 
@@ -563,6 +577,9 @@ func normalizeDefinition(def Definition) Definition {
 	}
 	for i := range def.Triggers {
 		def.Triggers[i] = triggers.NormalizeTrigger(def.Triggers[i])
+	}
+	if def.Retention != nil {
+		def.Retention.Period = strings.TrimSpace(def.Retention.Period)
 	}
 	for i := range def.Outputs {
 		if def.Outputs[i].Publish != nil {
@@ -735,6 +752,20 @@ func validateDefinition(def Definition) error {
 		}
 		if out.Name == "" && out.Pattern == "" && out.FileType == "" {
 			return errors.New("output must define file_type, name, or pattern")
+		}
+	}
+	if def.Retention != nil {
+		if def.Retention.EnabledValue() {
+			if def.Retention.Period == "" {
+				return errors.New("retention.period must be a positive duration")
+			}
+			if _, err := duration.ParsePositive(def.Retention.Period); err != nil {
+				return fmt.Errorf("retention.period %q invalid: %w", def.Retention.Period, err)
+			}
+		} else if def.Retention.Period != "" {
+			if _, err := duration.ParsePositive(def.Retention.Period); err != nil {
+				return fmt.Errorf("retention.period %q invalid: %w", def.Retention.Period, err)
+			}
 		}
 	}
 	seenTriggers := map[string]bool{}

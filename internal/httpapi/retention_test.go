@@ -1,0 +1,158 @@
+package httpapi_test
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+
+	"github.com/gobobr/veriproc/internal/auth"
+	"github.com/gobobr/veriproc/internal/config"
+	"github.com/gobobr/veriproc/internal/health"
+	"github.com/gobobr/veriproc/internal/httpapi"
+	"github.com/gobobr/veriproc/internal/retention"
+	"github.com/gobobr/veriproc/internal/store"
+)
+
+func newRetentionAPI(t *testing.T, withAuth bool) (*httptest.Server, *store.Store, string) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open("sqlite://" + filepath.Join(t.TempDir(), "retapi.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(t.TempDir(), "working")
+	cfg := &config.Config{
+		InstanceID: "test",
+		Storage:    config.PathsConfig{WorkingRootBase: base},
+		Retention: &config.RetentionConfig{
+			SchedulerEnabled: boolPtr(false),
+			WorkingRoots:     &config.WorkingRootsRetention{Period: "24h"},
+		},
+	}
+	svc := retention.New(retention.Config{
+		Store: st, Config: cfg, Logger: zerolog.Nop(),
+		Clock: func() time.Time { return time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC) },
+	})
+	deps := httpapi.Deps{
+		Config: &config.Config{InstanceID: "test"},
+		Health: health.NewAggregator(time.Second),
+		Logger: zerolog.Nop(),
+	}
+	deps.Retention = svc
+	if withAuth {
+		deps.Authn = auth.NewStaticAuthenticator(map[string]auth.Principal{
+			"op-secret":     {Subject: "alice", Role: auth.RoleOperator},
+			"reader-secret": {Subject: "bob", Role: auth.RoleReader},
+		})
+	}
+	srv := httptest.NewServer(httpapi.NewRouter(deps))
+	t.Cleanup(func() { srv.Close(); _ = st.Close() })
+
+	if err := st.Stations().Insert(ctx, &store.StationRevisionRecord{
+		RevisionID: "rev-S", StationID: "S", StationName: "S",
+		ContentHash: "h", SchemaVersion: "v1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	created := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	if err := st.Tasks().Insert(ctx, &store.TaskRecord{
+		TaskID: "t-old", SchemaVersion: "v1", DestinationStationID: "S",
+		WindowStart: created.Add(-time.Hour), WindowEnd: created,
+		ClientMetadata: json.RawMessage(`{}`), RoutingContent: json.RawMessage(`{}`),
+		RoutingContentHash: "rh", SubmissionOrigin: "client", State: "completed", CreatedAt: created,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Runs().Insert(ctx, &store.RunRecord{
+		RunID: "r-old", TaskID: "t-old", StationRevisionID: "rev-S",
+		RetryIndex: 0, WorkingRoot: filepath.Join(base, "r-old"), State: "complete", Canonicality: "canonical",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return srv, st, base
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestRetentionAPI_DryRunUnknownFieldAndAuth(t *testing.T) {
+	srv, st, base := newRetentionAPI(t, true)
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/maintenance/retention", strings.NewReader(`{"dry_run":true}`))
+	req.Header.Set("Authorization", "Bearer op-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	rep := decodeReport(t, resp.Body)
+	if rep["dry_run"] != true || rep["tasks_removed"].(float64) != 1 {
+		t.Fatalf("report = %#v", rep)
+	}
+	roots, _ := rep["working_roots"].([]any)
+	if len(roots) != 1 || roots[0] != filepath.Join(base, "r-old") {
+		t.Fatalf("working_roots = %#v", roots)
+	}
+	if _, err := st.Tasks().Get(context.Background(), "t-old"); err != nil {
+		t.Fatalf("dry-run mutated task: %v", err)
+	}
+
+	req, _ = http.NewRequest(http.MethodPost, srv.URL+"/api/v1/maintenance/retention", strings.NewReader(`{"unknown":1}`))
+	req.Header.Set("Authorization", "Bearer op-secret")
+	resp2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadRequest || errCode(t, body2) != "invalid_request" {
+		t.Fatalf("unknown field status=%d body=%s", resp2.StatusCode, body2)
+	}
+
+	// No token -> 401; reader -> 403; operator -> 200.
+	req, _ = http.NewRequest(http.MethodPost, srv.URL+"/api/v1/maintenance/retention", strings.NewReader(`{"dry_run":true}`))
+	resp3, _ := http.DefaultClient.Do(req)
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("no token status = %d", resp3.StatusCode)
+	}
+	req, _ = http.NewRequest(http.MethodPost, srv.URL+"/api/v1/maintenance/retention", strings.NewReader(`{"dry_run":true}`))
+	req.Header.Set("Authorization", "Bearer reader-secret")
+	resp4, _ := http.DefaultClient.Do(req)
+	resp4.Body.Close()
+	if resp4.StatusCode != http.StatusForbidden {
+		t.Fatalf("reader status = %d", resp4.StatusCode)
+	}
+}
+
+func TestRetentionAPI_OnDemandExecutes(t *testing.T) {
+	srv, st, _ := newRetentionAPI(t, false)
+	resp, err := http.Post(srv.URL+"/api/v1/maintenance/retention", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	rep := decodeReport(t, resp.Body)
+	if rep["tasks_removed"].(float64) != 1 {
+		t.Fatalf("report = %#v", rep)
+	}
+	if _, err := st.Tasks().Get(context.Background(), "t-old"); err == nil {
+		t.Fatal("on-demand sweep did not remove task")
+	}
+}

@@ -133,6 +133,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return c.cmdUsers(sub, tail)
 	case "clean":
 		return c.cmdClean(tail)
+	case "retention":
+		return c.cmdRetention(sub, tail)
 	case "health":
 		return c.cmdHealth()
 	case "readiness":
@@ -229,7 +231,7 @@ func envOr(k, def string) string {
 func dispatch(args []string) (cmd, sub string, rest []string) {
 	cmd = args[0]
 	switch cmd {
-	case "task", "run", "artifact", "group", "groups", "station", "stations", "users":
+	case "task", "run", "artifact", "group", "groups", "station", "stations", "users", "retention":
 		if len(args) >= 2 {
 			return cmd, args[1], args[2:]
 		}
@@ -2492,6 +2494,7 @@ Commands:
   station prune      [--purge] [--yes]
   station topology   [--format block|mermaid] [--by-input]
   clean         (--before TS | --after TS) [--by BASIS] [--station STATION_ID] [--dry-run] [--force] [--quiet] [--cascade]
+  retention run [--dry-run] [--station STATION_ID] [--force]
   users list    [--profile PATH]
   users add     [--profile PATH] [--label TEXT] SUBJECT reader|operator
   users revoke  [--profile PATH] SUBJECT

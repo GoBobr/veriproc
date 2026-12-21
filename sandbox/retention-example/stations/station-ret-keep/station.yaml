@@ -1,0 +1,15 @@
+station_id: retKeep
+station_name: Retention opt-out station
+schema_version: veriproc.station/v1
+description: |
+  Minimal station demonstrating retention.enabled: false: its tasks, runs and
+  working roots are never removed by working-root retention.
+
+joborder:
+  format: none
+
+inputs: []
+outputs: []
+
+retention:
+  enabled: false

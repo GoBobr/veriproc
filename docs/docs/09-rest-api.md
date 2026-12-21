@@ -92,6 +92,7 @@ and the console station activity view's failed task-only section.
 | Method | Path | Purpose |
 |--------|------|---------|
 | POST | `/api/v1/maintenance/clean` | Bulk delete by filter. |
+| POST | `/api/v1/maintenance/retention` | Run one on-demand retention sweep (`dry_run`, optional `station_id`). |
 
 > Endpoint groups are only mounted if the corresponding service is configured, so a
 > minimal deployment may expose a subset.
@@ -262,6 +263,28 @@ POST /api/v1/maintenance/clean
 ```
 
 Returns a report of what was (or would be) deleted.
+
+## 9.8.1 Maintenance retention
+
+```http
+POST /api/v1/maintenance/retention
+{
+  "dry_run": true,
+  "station_id": "SCENE-L2"
+}
+```
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `dry_run` | bool | Evaluate selection and return projected work without DB/FS mutation, cleanup-intent creation, or `retention.log` writes. |
+| `station_id` | string | Optional station filter. Restricts work to that station's working-root tasks and skips rolling-archive and orphan-root scopes. An unknown station returns an empty report. |
+
+Unknown fields are rejected with `invalid_request`. When API auth is enabled the
+endpoint requires an `operator` credential (mutating method). The response is the
+structured sweep report: `dry_run`, `tasks_removed`, `runs_removed`,
+`working_roots`, `orphan_roots`, `archive_entries`, `stations`, `skipped`,
+`cleanup_intents`, and `errors`. The endpoint remains available when
+`retention.scheduler_enabled: false`.
 
 ## 9.9 Error envelope
 

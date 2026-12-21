@@ -179,68 +179,61 @@ func (s *Store) purgeTasksNullify(ctx context.Context, taskIDs []string, res *Pu
 		if err := tx.deferForeignKeys(ctx); err != nil {
 			return err
 		}
-		// 1. Orphan child tasks.
-		ph, args := placeholders(taskIDs)
-		if _, err := tx.tx.ExecContext(ctx,
-			`UPDATE tasks SET parent_task_id = NULL WHERE parent_task_id IN (`+ph+`)`, args...); err != nil {
-			return err
-		}
-
-		// 2. For each run: delete NOT NULL constrained rows, nullify nullable FKs, delete run.
-		runIDsLocal := runIDs
-		if len(runIDsLocal) == 0 {
-			runIDsLocal = nil
-		}
-		if len(runIDsLocal) > 0 {
-			if err := deleteNotNullForRun(ctx, tx.tx, runIDsLocal, &res.Counts); err != nil {
-				return err
-			}
-			if err := nullifyRunFKs(ctx, tx.tx, runIDsLocal, &res.Counts); err != nil {
-				return err
-			}
-			// Delete the runs themselves (FK on task_id can't be nullified — NOT NULL).
-			rph, rargs := placeholders(runIDsLocal)
-			if n, err := execCount(ctx, tx.tx,
-				`DELETE FROM runs WHERE run_id IN (`+rph+`)`, rargs...); err != nil {
-				return err
-			} else {
-				res.Counts.Runs += n
-			}
-		}
-
-		// 3. Nullify task-scoped FKs.
-		if n, err := execCount(ctx, tx.tx,
-			`UPDATE task_history_entries SET task_id = NULL WHERE task_id IN (`+ph+`)`, args...); err != nil {
-			return err
-		} else {
-			res.Counts.TaskHistoryEntries += n
-		}
-		if n, err := execCount(ctx, tx.tx,
-			`DELETE FROM split_group_members WHERE task_id IN (`+ph+`)`, args...); err != nil {
-			return err
-		} else {
-			res.Counts.SplitGroupMembers += n
-		}
-
-		// 4. Nullify task's idempotency_record_id, then delete the task.
-		// The idempotency_records rows themselves are NOT deleted. They are
-		// kept deliberately so that the original submission keys remain
-		// recorded and cannot be re-used for a different (re-submitted) task —
-		// effectively replay-protection. The cascade path deletes them because
-		// the operator has explicitly asked for a complete teardown.
-		if _, err := tx.tx.ExecContext(ctx,
-			`UPDATE tasks SET idempotency_record_id = NULL WHERE task_id IN (`+ph+`)`, args...); err != nil {
-			return err
-		}
-		if n, err := execCount(ctx, tx.tx,
-			`DELETE FROM tasks WHERE task_id IN (`+ph+`)`, args...); err != nil {
-			return err
-		} else {
-			res.Counts.Tasks += n
-		}
-		return nil
+		return purgeTasksNullifyRowsTx(ctx, tx, taskIDs, runIDs, &res.Counts)
 	})
 	return res, err
+}
+
+// purgeTasksNullifyRowsTx performs the non-cascade task/run purge inside an
+// existing transaction using pre-collected run IDs.
+func purgeTasksNullifyRowsTx(ctx context.Context, tx *Tx, taskIDs, runIDs []string, counts *DeletionCounts) error {
+	ph, args := placeholders(taskIDs)
+	if _, err := tx.tx.ExecContext(ctx,
+		`UPDATE tasks SET parent_task_id = NULL WHERE parent_task_id IN (`+ph+`)`, args...); err != nil {
+		return err
+	}
+	runIDsLocal := runIDs
+	if len(runIDsLocal) == 0 {
+		runIDsLocal = nil
+	}
+	if len(runIDsLocal) > 0 {
+		if err := deleteNotNullForRun(ctx, tx.tx, runIDsLocal, counts); err != nil {
+			return err
+		}
+		if err := nullifyRunFKs(ctx, tx.tx, runIDsLocal, counts); err != nil {
+			return err
+		}
+		rph, rargs := placeholders(runIDsLocal)
+		if n, err := execCount(ctx, tx.tx,
+			`DELETE FROM runs WHERE run_id IN (`+rph+`)`, rargs...); err != nil {
+			return err
+		} else {
+			counts.Runs += n
+		}
+	}
+	if n, err := execCount(ctx, tx.tx,
+		`UPDATE task_history_entries SET task_id = NULL WHERE task_id IN (`+ph+`)`, args...); err != nil {
+		return err
+	} else {
+		counts.TaskHistoryEntries += n
+	}
+	if n, err := execCount(ctx, tx.tx,
+		`DELETE FROM split_group_members WHERE task_id IN (`+ph+`)`, args...); err != nil {
+		return err
+	} else {
+		counts.SplitGroupMembers += n
+	}
+	if _, err := tx.tx.ExecContext(ctx,
+		`UPDATE tasks SET idempotency_record_id = NULL WHERE task_id IN (`+ph+`)`, args...); err != nil {
+		return err
+	}
+	if n, err := execCount(ctx, tx.tx,
+		`DELETE FROM tasks WHERE task_id IN (`+ph+`)`, args...); err != nil {
+		return err
+	} else {
+		counts.Tasks += n
+	}
+	return nil
 }
 
 // CollectTaskClosure returns the supplied task IDs plus all transitive

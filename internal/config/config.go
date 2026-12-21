@@ -53,13 +53,14 @@ type Config struct {
 	Publisher         PublisherConfig           `yaml:"publisher"`
 	Executor          ExecutorConfig            `yaml:"executor"`
 	Generators        map[string]Generator      `yaml:"generators"`
+	Retention         *RetentionConfig          `yaml:"retention,omitempty"`
 }
 
 // RollingArchive describes a configured archive root (Spec §2.3.1).
 type RollingArchive struct {
-	Path            string `yaml:"path"`
-	RetentionPolicy string `yaml:"retention"`
-	Mode            string `yaml:"mode"`
+	Path      string                  `yaml:"path"`
+	Retention RollingArchiveRetention `yaml:"retention,omitempty"`
+	Mode      string                  `yaml:"mode"`
 }
 
 // ProductCategory defines the ordered folder search list for an input category.
@@ -199,6 +200,7 @@ type AuthConfig struct {
 // PathsConfig configures filesystem roots referenced by later milestones.
 type PathsConfig struct {
 	WorkingRootBase    string              `yaml:"working_root_base"`
+	LogDir             string              `yaml:"log_dir,omitempty"`
 	StationConfigRoot  string              `yaml:"station_config_root"`
 	StationConfigRoots []StationConfigRoot `yaml:"station_config_roots"`
 	// StationOrder lists station IDs in the desired display order. When set it
@@ -540,6 +542,9 @@ func (c *Config) Validate() error {
 			c.Storage.StationSort, "folder_name", "station_id")
 	}
 	if err := c.validateExecutor(); err != nil {
+		return err
+	}
+	if err := c.validateRetention(); err != nil {
 		return err
 	}
 	return nil

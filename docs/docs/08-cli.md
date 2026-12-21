@@ -49,6 +49,7 @@ veriproc station list
 | `station remove <id>` | `DELETE /api/v1/stations/{id}` (retire; `--purge` also deletes its tasks/runs/working roots) |
 | `station prune` | `GET /api/v1/stations/missing` + `DELETE /api/v1/stations/{id}` per station (`--purge`, `--yes`) |
 | `clean` | `POST /api/v1/maintenance/clean` |
+| `retention run` | `POST /api/v1/maintenance/retention` |
 | `users list` | local (access-profile file) |
 | `users add` | local (access-profile file) |
 | `users revoke` | local (access-profile file) |
@@ -286,6 +287,32 @@ Timestamps accept the formats listed in [§8.16 Timestamp formats](#816-timestam
 
 Canonical runs are protected by the daemon's cleaning rules; see
 [Operations §11.5](11-operations.md).
+
+## 8.11.1 `retention run`
+
+Run one immediate retention sweep using the daemon's configured policies.
+
+```bash
+veriproc retention run [--dry-run] [--station STATION_ID] [--force]
+```
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--dry-run` | false | Report projected cleanup without DB/FS mutation, intents, or `retention.log` writes. |
+| `--station <id>` | — | Restrict the sweep to that station's working-root tasks; skips orphan-root and rolling-archive scopes. Unknown station is an empty no-op. |
+| `--force` | false | Skip the confirmation prompt after the dry-run preview. |
+
+Without `--dry-run` the command first requests a dry-run preview, prints it, and asks
+for confirmation unless `--force` is set. The real sweep returns the structured report
+in the selected global output mode (`table`, `json`, or `yaml`). API validation errors
+map to exit code 3 as usual. Retention remains available with
+`retention.scheduler_enabled: false`.
+
+```bash
+veriproc retention run --dry-run
+veriproc retention run --dry-run --station SCENE-L2
+veriproc retention run --force
+```
 
 ## 8.12 `users` — access-profile management
 

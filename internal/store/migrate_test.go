@@ -32,6 +32,8 @@ func TestMigrate_FreshDB_7_3_2(t *testing.T) {
 		"split_group_members",
 		"trigger_state",
 		"trigger_slots",
+		"cleanup_intents",
+		"cleanup_attempts",
 	}
 	for _, tbl := range wantTables {
 		var name string

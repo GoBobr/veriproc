@@ -1,0 +1,52 @@
+schema_version: veriproc.instance/v1
+instance_id: retention-example
+
+http:
+  bind_addr: 127.0.0.1:8099
+
+log:
+  level: info
+  format: console
+
+db:
+  dsn: sqlite://sandbox/data/retention-example/veriproc.db
+
+storage:
+  working_root_base: sandbox/data/retention-example/working-roots
+  station_config_root: sandbox/retention-example/stations
+  log_dir: sandbox/data/retention-example/logs
+
+# Scoped retention example. Scheduler is disabled so sweeps are manual while
+# testing; remove scheduler_enabled (or set true) to run automatically.
+retention:
+  schedule: "0 0 3 * * *"        # seconds-first UTC cron
+  scheduler_enabled: false
+  sweep_orphan_roots: true
+  working_roots:
+    enabled: true
+    period: 14d
+    basis: processing-time
+
+rolling_archives:
+  # Opted-in archive: only old top-level entries are expired by mtime.
+  demo-ra:
+    path: sandbox/data/retention-example/rolling-archives/demo
+    mode: read_write
+    retention:
+      enabled: true
+      period: 14d
+      basis: mtime
+  # Legacy scalar label: accepted but non-enforcing (entries are kept).
+  legacy-aux:
+    path: sandbox/data/retention-example/rolling-archives/legacy
+    mode: read_only
+    retention: keep-fixtures
+
+product_categories:
+  - name: aux
+    folders:
+      - rolling:demo-ra
+      - rolling:legacy-aux
+
+executor:
+  type: stub

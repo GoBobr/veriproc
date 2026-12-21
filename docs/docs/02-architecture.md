@@ -127,6 +127,9 @@ responsibility so you can navigate the source.
 | `internal/reconciler` | Periodic recovery of stale runs using executor exit markers |
 | `internal/triggers` | Station schedule trigger parsing (seconds-first cron), window derivation, and the daemon scheduler loop with persisted slot watermarks |
 | `internal/cleaner` | Deletion of tasks/runs with working-root cleanup; filtered maintenance clean |
+| `internal/duration` | Shared positive duration parsing (Go, ISO-8601 `PT`, day suffix) |
+| `internal/cleanup` | Transport-neutral durable cleanup assignment/result worker boundary and local guarded remover |
+| `internal/retention` | Scoped retention policies, UTC cron scheduler, scanners, audit logging, cleanup-intent adapter and on-demand sweep |
 | `internal/fileops` | Metadata-identity verification and staged publication primitives (atomic copy/move, symlink, directory replacement) |
 | `internal/canonjson` | Deterministic, key-sorted JSON used for fingerprint hashing |
 | `internal/auth` | Bearer-token authentication, `viewer`/`operator` roles, per-principal quotas |
@@ -146,6 +149,13 @@ window, station revision, and optional trigger args/env. Slot idempotency on
 `(station_id, trigger_id, slot)`, watermarks, and skipped-overlap outcomes are persisted
 in `trigger_state` and `trigger_slots`; triggered runs also receive
 `VERIPROC_TRIGGER_ID` and `VERIPROC_TRIGGER_SLOT` in their runtime environment.
+
+When retention policies are configured, the daemon also runs a retention scheduler
+(unless `retention.scheduler_enabled: false`) and a cleanup worker. Scheduled sweeps
+evaluate working-root, orphan-root, and per-archive scopes directly without creating
+tasks/runs or calling HTTP, and enqueue durable `cleanup_intents`; the worker claims
+intents, verifies allowed-root containment and symlink safety, removes targets, and
+records `cleanup_attempts` results with stale-claim recovery on startup.
 
 ## 2.5 Technology
 

@@ -198,3 +198,99 @@ func TestDocumentedTriggerConfigurationLoads(t *testing.T) {
 		t.Fatalf("documented trigger example does not validate: %v", err)
 	}
 }
+
+func TestDocumentedRetentionConfigurationLoads(t *testing.T) {
+	doc := readDoc(t, "05-configuration.md")
+	section := strings.Index(doc, "### Scoped retention")
+	if section < 0 {
+		t.Fatal("Scoped retention section not found in 05-configuration.md")
+	}
+	rest := doc[section:]
+	open := strings.Index(rest, "```yaml")
+	if open < 0 {
+		t.Fatal("retention example code fence not found")
+	}
+	rest = rest[open+len("```yaml"):]
+	close := strings.Index(rest, "```")
+	if close < 0 {
+		t.Fatal("retention example code fence not closed")
+	}
+	block := strings.TrimSpace(rest[:close])
+	path := filepath.Join(t.TempDir(), "instance.yaml")
+	if err := os.WriteFile(path, []byte("instance_id: docs-retention\n"+block+"\n"), 0o600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+	cfg, err := config.Load([]string{"--config", path}, nil)
+	if err != nil {
+		t.Fatalf("documented retention example does not validate: %v", err)
+	}
+	if cfg.Retention == nil || cfg.Retention.WorkingRoots == nil || cfg.Retention.WorkingRoots.Period != "28d" {
+		t.Fatalf("documented retention config parsed unexpectedly: %+v", cfg.Retention)
+	}
+	if cfg.RollingArchives["adpp-ra"].Retention.Period != "28d" {
+		t.Fatalf("documented rolling archive retention missing: %+v", cfg.RollingArchives["adpp-ra"])
+	}
+}
+
+func TestDocumentedStationRetentionLoads(t *testing.T) {
+	doc := readDoc(t, "06-stations.md")
+	section := strings.Index(doc, "### Retention overrides")
+	if section < 0 {
+		t.Fatal("Retention overrides section not found in 06-stations.md")
+	}
+	rest := doc[section:]
+	open := strings.Index(rest, "```yaml")
+	if open < 0 {
+		t.Fatal("station retention example code fence not found")
+	}
+	rest = rest[open+len("```yaml"):]
+	close := strings.Index(rest, "```")
+	if close < 0 {
+		t.Fatal("station retention example code fence not closed")
+	}
+	block := strings.TrimSpace(rest[:close])
+	stationYAML := "station_id: fast\nstation_name: fast\nschema_version: veriproc.station/v1\njoborder:\n  format: none\n" + block + "\n"
+	path := filepath.Join(t.TempDir(), "station.yaml")
+	if err := os.WriteFile(path, []byte(stationYAML), 0o600); err != nil {
+		t.Fatalf("write temp station: %v", err)
+	}
+	def, err := stations.ReadDefinition(path, map[string]string{})
+	if err != nil {
+		t.Fatalf("documented station retention example does not parse: %v", err)
+	}
+	if def.Retention == nil || def.Retention.Period != "7d" {
+		t.Fatalf("station retention = %+v", def.Retention)
+	}
+	if _, err := stations.SpecFromDefinition(def); err != nil {
+		t.Fatalf("documented station retention example does not validate: %v", err)
+	}
+}
+
+func TestDocumentedRetentionCLIAndAPIInventory(t *testing.T) {
+	cliDoc := readDoc(t, "08-cli.md")
+	restDoc := readDoc(t, "09-rest-api.md")
+	modelDoc := readDoc(t, "14-data-model-reference.md")
+	if !strings.Contains(cliDoc, "retention run") {
+		t.Error("CLI doc missing retention run")
+	}
+	if !strings.Contains(restDoc, "/api/v1/maintenance/retention") {
+		t.Error("REST doc missing retention endpoint")
+	}
+	if !strings.Contains(modelDoc, "cleanup_intents") || !strings.Contains(modelDoc, "cleanup_attempts") {
+		t.Error("data model doc missing cleanup tables")
+	}
+	cliSrc := readSource(t, "cmd/veriproc/main.go")
+	if !strings.Contains(cliSrc, `"retention"`) {
+		t.Error("CLI dispatch does not wire retention command")
+	}
+	routerSrc := readSource(t, "internal/httpapi/router.go")
+	if !strings.Contains(routerSrc, "/api/v1/maintenance/retention") {
+		t.Error("HTTP router does not wire retention endpoint")
+	}
+	migSrc := readSource(t, "internal/store/migrations/0008_retention_cleanup.sql")
+	for _, tbl := range []string{"cleanup_intents", "cleanup_attempts"} {
+		if !strings.Contains(migSrc, tbl) {
+			t.Errorf("migration missing %s", tbl)
+		}
+	}
+}

@@ -1,0 +1,15 @@
+station_id: retDemo
+station_name: Retention demo station
+schema_version: veriproc.station/v1
+description: |
+  Minimal station demonstrating a per-station retention override. Tasks
+  destined for retDemo expire after 7d instead of the central 14d period.
+
+joborder:
+  format: none
+
+inputs: []
+outputs: []
+
+retention:
+  period: 7d

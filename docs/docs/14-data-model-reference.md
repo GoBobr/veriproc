@@ -40,6 +40,7 @@ The normative persistence behavior requirements (identity models, immutability, 
 - **Uniqueness:** unique `station_revision_id`; unique `(station_id, content_hash)`; deployment-wide unique active `station_id` and `station_name`.
 - **Indexes:** station id; station_name; content hash; effective timestamp.
 - **Retention:** a revision referenced by a run stays queryable for that run's retention period.
+- **Implementation note:** `declared_triggers` (migration `0007`) and `declared_retention` (migration `0008`) snapshot station triggers and retention overrides on the revision; `declared_retention` is a JSON `{enabled, period}` object or empty.
 - **Implementation status:** the implemented table has no `validation_status` column; the `station_name`, `content_hash`, and `effective_at` indexes and deployment-wide uniqueness of active station id/name beyond `(station_id, content_hash)` are not present (Known Issue). Migration `0007_schedule_triggers.sql` adds `declared_triggers` to freeze the station's trigger snapshot with each revision.
 
 ## instance_configuration_revisions
@@ -173,6 +174,24 @@ The normative persistence behavior requirements (identity models, immutability, 
 - **Indexes:** task id.
 - **Implementation status:** added by migration `0007_schedule_triggers.sql`. Slot rows prevent duplicate task creation across restarts and record overlap skips; task deletion does not re-fire an already evaluated slot.
 
+## cleanup_intents
+
+- **Primary key:** `intent_id` (e.g. `ci-<uuid>`).
+- **Required fields:** `dedupe_key`; `kind` (`working_root`, `orphan_root`, `archive_entry`); `target_path` (absolute for working/orphan roots, relative top-level entry name for archive entries); `state` (`pending`, `claimed`, `completed`); `attempts`; timestamps (`created_at`, `updated_at`).
+- **Optional fields:** `station_id`, `archive_id`, `task_id`, `run_id`, `claim_token`, `claim_expires_at`, `last_error`, `completed_at`.
+- **Uniqueness:** one active (`pending` or `claimed`) intent per `dedupe_key` via partial unique index `idx_cleanup_intents_active_dedupe`; completed intents may later be re-created with the same key.
+- **Indexes:** state+created_at; station_id; archive_id.
+- **Implementation status:** added by migration `0008_retention_cleanup.sql`. Working-root intents are inserted in the same transaction as the task/run purge; orphan and archive-entry intents are enqueued by retention sweeps. Retention policy code never deletes filesystem paths directly.
+
+## cleanup_attempts
+
+- **Primary key:** `attempt_id` (e.g. `<intent_id>-a<attempt_no>`).
+- **Required fields:** `intent_id` (FK to `cleanup_intents`, cascade delete); `attempt_no`; `claim_token`; `state` (`claimed`, `succeeded`, `failed`); `recorded_at`.
+- **Optional fields:** `failure_stage`, `failure_reason`, `outcome` (`removed`, `already_absent`, etc.), `completed_at`.
+- **Uniqueness:** `(intent_id, attempt_no)`; unique attempt id.
+- **Indexes:** intent_id; state.
+- **Implementation status:** added by migration `0008_retention_cleanup.sql`. Failed attempts return the intent to `pending` for retry; expired claims are recovered on startup/claim (`failure_stage = recovery`). Successful completion marks the intent `completed`; duplicate result submissions are idempotent.
+
 ## processing_fingerprint fields/records
 
 - **Storage:** either `runs.processing_fingerprint` columns (indexed, immutable after computation; populated before dispatch eligibility) or a separate record keyed by fingerprint value with owner reference constrained to one `(task_id, retry_index)`.
@@ -191,3 +210,4 @@ The following tables exist in the implemented store but exceed the target specif
 - `canonicality_audit` — canonicality ownership change audit, standing in for supersession/promotion history on `deduplication_records`.
 - `join_arrival_count` — tracks independent upstream run contributions that coalesce onto a shared join-mode downstream task.
 - `trigger_state` / `trigger_slots` — station schedule trigger watermarks and evaluated slot ledger (migration `0007_schedule_triggers.sql`).
+- `cleanup_intents` / `cleanup_attempts` — durable filesystem cleanup worker boundary for scoped retention (migration `0008_retention_cleanup.sql`).

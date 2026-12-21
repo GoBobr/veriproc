@@ -111,6 +111,7 @@ downstream:
 | `outputs[]`    | `directory`                             | Custom directory where the workload writes this output. Supports context references (e.g. `<working_root>/output2/`). Defaults to `<working_root>/output/`. The daemon resolves this path, writes it into the `outputs[].directory` field of the job order, and looks in this directory during output validation.                                                                                                                                            |
 | `outputs[]`    | `publish`                               | Optional: `rolling_archive` target and `mode` (`copy`/`move`/`symlink`/`hardlink`). See [Publication modes](#publication-modes).                                                                                                                                                                                                                                                                                                                                                                                    |
 | `downstream[]` | `station_id`                            | Stations to route to on canonical success.                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| top | `retention` | Optional per-station working-root retention override: `period` (positive duration) and/or `enabled: false` to keep this station's tasks. See [Retention overrides](#retention-overrides). |
 
 ### Schedule triggers
 
@@ -175,6 +176,33 @@ triggers:
 ```
 
 Manual scans remain ordinary task submissions (`veriproc submit --station watch ...`).
+
+### Retention overrides
+
+A station may refine central working-root retention for tasks destined for that
+station. Without an override, the central `retention.working_roots.period` applies.
+`enabled: false` opts the station out and keeps all its tasks.
+
+```yaml
+retention:
+  period: 7d
+```
+
+Set `enabled: false` (period may be omitted) to keep a station's tasks indefinitely:
+
+```yaml
+retention:
+  enabled: false
+```
+
+- `period` accepts the same positive Go, ISO-8601 `PT`, and day-suffixed durations as
+  the instance retention policy; invalid values fail station loading and identify
+  `retention.period`.
+- Overrides are part of the station definition/content hash and appear in the station
+  config view (`retention`).
+- An active override requires central `retention.working_roots` to be enabled, and
+  requires a central `retention.schedule` when the daemon retention scheduler is
+  enabled. Misconfigured overrides fail daemon startup rather than being ignored.
 
 ### Input window-match rules
 

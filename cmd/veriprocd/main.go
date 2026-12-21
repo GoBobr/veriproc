@@ -21,6 +21,7 @@ import (
 	"github.com/gobobr/veriproc/internal/accessprofile"
 	"github.com/gobobr/veriproc/internal/auth"
 	"github.com/gobobr/veriproc/internal/cleaner"
+	"github.com/gobobr/veriproc/internal/cleanup"
 	"github.com/gobobr/veriproc/internal/config"
 	"github.com/gobobr/veriproc/internal/executor"
 	"github.com/gobobr/veriproc/internal/groups"
@@ -29,6 +30,7 @@ import (
 	"github.com/gobobr/veriproc/internal/logging"
 	"github.com/gobobr/veriproc/internal/publisher"
 	"github.com/gobobr/veriproc/internal/reconciler"
+	"github.com/gobobr/veriproc/internal/retention"
 	"github.com/gobobr/veriproc/internal/runs"
 	"github.com/gobobr/veriproc/internal/stations"
 	"github.com/gobobr/veriproc/internal/store"
@@ -108,6 +110,9 @@ func run(args []string) error {
 		for i, sp := range specs {
 			loadedDirOrder[i] = sp.StationID
 		}
+	}
+	if err := retention.ValidateStationRetention(cfg, registry.RetentionOverrides()); err != nil {
+		return err
 	}
 	taskSvc := tasks.NewService(st, registry, nil, nil)
 	taskSvc.SetNaming(cfg.Naming)
@@ -225,6 +230,27 @@ func run(args []string) error {
 		Checkpointer: publicationAdapter,
 	})
 
+	retentionAudit := retention.NewAuditLogger(cfg.Storage.LogDir)
+	retentionSvc := retention.New(retention.Config{
+		Store:    st,
+		Config:   cfg,
+		Stations: registry,
+		Audit:    retentionAudit,
+		Logger:   logger,
+	})
+	cleanupAdapter := retention.NewStoreCleanupAdapter(st, cfg, retentionAudit, logger)
+	cleanupSvc := cleanup.New(cleanup.Config{
+		WorkSource:   cleanupAdapter,
+		ResultSink:   cleanupAdapter,
+		AllowedRoots: retention.CleanupAllowedRoots(cfg),
+		Workers:      1,
+		Interval:     time.Second,
+		Logger:       logger,
+	})
+	if err := st.RecoverCleanupClaims(context.Background(), time.Now().UTC()); err != nil {
+		return fmt.Errorf("recover cleanup claims: %w", err)
+	}
+
 	router := httpapi.NewRouter(httpapi.Deps{
 		Config:                cfg,
 		Health:                agg,
@@ -234,6 +260,7 @@ func run(args []string) error {
 		Stations:              stationSvc,
 		Groups:                groupSvc,
 		Cleaner:               cleaner.New(st, logger),
+		Retention:             retentionSvc,
 		Authn:                 authn,
 		AllowAnonymousReaders: cfg.Auth.AllowUnauthenticatedReaders,
 		Quota:                 quota,
@@ -264,6 +291,22 @@ func run(args []string) error {
 
 	// Station schedule triggers: create ordinary tasks on due cron slots.
 	go triggerScheduler.Run(dispatcherCtx)
+
+	// Scoped retention: cleanup worker runs whenever policies exist (including
+	// for manual on-demand sweeps with scheduler_enabled=false); the cron loop
+	// starts only when the scheduler is enabled.
+	if retentionSvc.HasAnyPolicy() {
+		go func() {
+			if err := cleanupSvc.Run(dispatcherCtx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Warn().Err(err).Msg("cleanup worker exited with error")
+			}
+		}()
+	}
+	if retentionSvc.SchedulerEnabled() {
+		go retentionSvc.Run(dispatcherCtx)
+	} else if cfg.Retention != nil {
+		logger.Info().Msg("retention scheduler inactive (scheduler_enabled=false or schedule absent)")
+	}
 
 	// M6: idempotency-record sweeper. Runs hourly; safe to omit when no
 	// idempotency records are written.

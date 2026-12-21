@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/gobobr/veriproc/internal/duration"
 )
 
 // Window describes the generic task-window derivation for a triggered slot.
@@ -178,40 +180,9 @@ func WindowForSlot(t Trigger, slot time.Time) (time.Time, time.Time, error) {
 }
 
 func parseDuration(s string) (time.Duration, error) {
-	if d, err := time.ParseDuration(s); err == nil {
-		return d, nil
-	}
-	if len(s) < 3 || s[0] != 'P' || s[1] != 'T' {
+	d, err := duration.Parse(s)
+	if err != nil {
 		return 0, fmt.Errorf("expected Go duration or ISO-8601 PT duration")
 	}
-	var total time.Duration
-	start := 2
-	for i := 2; i < len(s); i++ {
-		switch s[i] {
-		case 'H', 'M', 'S':
-			if start == i {
-				return 0, fmt.Errorf("missing number before %c", s[i])
-			}
-			var n int
-			if _, err := fmt.Sscanf(s[start:i], "%d", &n); err != nil {
-				return 0, fmt.Errorf("invalid number %q", s[start:i])
-			}
-			if n < 0 {
-				return 0, fmt.Errorf("negative duration component")
-			}
-			switch s[i] {
-			case 'H':
-				total += time.Duration(n) * time.Hour
-			case 'M':
-				total += time.Duration(n) * time.Minute
-			case 'S':
-				total += time.Duration(n) * time.Second
-			}
-			start = i + 1
-		}
-	}
-	if start != len(s) || total == 0 {
-		return 0, fmt.Errorf("expected Go duration or ISO-8601 PT duration")
-	}
-	return total, nil
+	return d, nil
 }

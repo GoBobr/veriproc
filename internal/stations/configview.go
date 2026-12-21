@@ -91,6 +91,9 @@ func (s *Service) ConfigView(ctx context.Context, stationID string) (*ConfigView
 	if err := unmarshalInto(doc, "triggers", rec.DeclaredTriggers); err != nil {
 		return nil, err
 	}
+	if err := unmarshalInto(doc, "retention", rec.DeclaredRetention); err != nil {
+		return nil, err
+	}
 
 	resolved := resolveConfigDoc(doc, s.configDefinitions)
 	redactSecrets(resolved, s.configEnv)
