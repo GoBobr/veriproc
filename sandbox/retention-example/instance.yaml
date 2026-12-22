@@ -28,7 +28,9 @@ retention:
     basis: processing-time
 
 rolling_archives:
-  # Opted-in archive: only old top-level entries are expired by mtime.
+  # Opted-in archive: old top-level entries expire by mtime. Filename-glob
+  # overrides deviate the period for long-cadence products; keep_last retains
+  # the newest N matching entries even when expired (0 disables the floor).
   demo-ra:
     path: sandbox/data/retention-example/rolling-archives/demo
     mode: read_write
@@ -36,6 +38,15 @@ rolling_archives:
       enabled: true
       period: 14d
       basis: mtime
+      keep_last: 0                 # unmatched entries: no floor
+      overrides:                   # first matching filename glob wins
+        # Annual map: longer period and always keep the newest matching entry.
+        - glob: "*SRFMAP_AX*"
+          period: 400d
+          keep_last: 1
+        # Monthly product: keep the two newest matching entries regardless of age.
+        - glob: "*WATREF_AX*"
+          keep_last: 2
   # Legacy scalar label: accepted but non-enforcing (entries are kept).
   legacy-aux:
     path: sandbox/data/retention-example/rolling-archives/legacy

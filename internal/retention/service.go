@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -460,43 +461,123 @@ func (s *Service) sweepRollingArchives(ctx context.Context, rep *Report, opts Ru
 			rep.addError(err)
 			continue
 		}
-		cutoff := now.Add(-period)
+		defaultKeepLast := r.KeepLastValue()
+		rules := make([]archiveRetentionRule, 0, len(r.Overrides))
+		for i, ov := range r.Overrides {
+			if _, err := path.Match(ov.Glob, "probe"); err != nil {
+				rep.addError(fmt.Errorf("archive %s: retention.overrides[%d].glob %q invalid: %w", id, i, ov.Glob, err))
+				continue
+			}
+			ovPeriod := period
+			if strings.TrimSpace(ov.Period) != "" {
+				ovPeriod, err = duration.ParsePositive(ov.Period)
+				if err != nil {
+					rep.addError(fmt.Errorf("archive %s: retention.overrides[%d].period %q invalid: %w", id, i, ov.Period, err))
+					continue
+				}
+			}
+			keepLast := defaultKeepLast
+			if ov.KeepLast != nil {
+				if *ov.KeepLast < 0 {
+					rep.addError(fmt.Errorf("archive %s: retention.overrides[%d].keep_last must be a non-negative integer", id, i))
+					continue
+				}
+				keepLast = *ov.KeepLast
+			}
+			rules = append(rules, archiveRetentionRule{glob: ov.Glob, period: ovPeriod, keepLast: keepLast})
+		}
+
+		// Group entries by their effective rule: first matching override wins,
+		// and unmatched entries use the top-level policy (last group).
+		groups := make([][]ArchiveEntry, len(rules)+1)
 		for _, e := range entries {
-			if e.ModTime.After(cutoff) {
+			idx := len(rules)
+			for i := range rules {
+				if ok, _ := path.Match(rules[i].glob, e.Name); ok {
+					idx = i
+					break
+				}
+			}
+			groups[idx] = append(groups[idx], e)
+		}
+		allRules := append(append([]archiveRetentionRule(nil), rules...), archiveRetentionRule{period: period, keepLast: defaultKeepLast})
+
+		for gi, group := range groups {
+			if len(group) == 0 {
 				continue
 			}
-			entryRep := ArchiveEntryReport{
-				ArchiveID: id,
-				Path:      e.Name,
-				Size:      e.Size,
-				ModTime:   e.ModTime,
-				IsDir:     e.IsDir,
-				Result:    "planned",
+			rule := allRules[gi]
+			protected := make(map[string]bool)
+			if rule.keepLast > 0 {
+				sorted := append([]ArchiveEntry(nil), group...)
+				sort.SliceStable(sorted, func(i, j int) bool {
+					if sorted[i].ModTime.Equal(sorted[j].ModTime) {
+						return sorted[i].Name < sorted[j].Name
+					}
+					return sorted[i].ModTime.After(sorted[j].ModTime)
+				})
+				n := rule.keepLast
+				if n > len(sorted) {
+					n = len(sorted)
+				}
+				for _, e := range sorted[:n] {
+					protected[e.Name] = true
+				}
 			}
-			if opts.DryRun {
+			cutoff := now.Add(-rule.period)
+			for _, e := range group {
+				if e.ModTime.After(cutoff) {
+					continue
+				}
+				if protected[e.Name] {
+					rep.ArchiveKept = append(rep.ArchiveKept, ArchiveKeptReport{
+						ArchiveID: id,
+						Path:      e.Name,
+						ModTime:   e.ModTime,
+						Reason:    "keep_last",
+					})
+					s.logger.Info().Str("scope", "archive_entry").Str("archive_id", id).Str("path", e.Name).Str("reason", "keep_last").Msg("retention: archive entry kept")
+					continue
+				}
+				entryRep := ArchiveEntryReport{
+					ArchiveID: id,
+					Path:      e.Name,
+					Size:      e.Size,
+					ModTime:   e.ModTime,
+					IsDir:     e.IsDir,
+					Result:    "planned",
+				}
+				if opts.DryRun {
+					rep.ArchiveEntries = append(rep.ArchiveEntries, entryRep)
+					continue
+				}
+				rec := &store.CleanupIntentRecord{
+					IntentID:   "ci-" + uuid.NewString(),
+					DedupeKey:  "archive_entry:" + id + ":" + e.Name,
+					Kind:       store.CleanupKindArchiveEntry,
+					ArchiveID:  id,
+					TargetPath: e.Name,
+					State:      store.CleanupIntentPending,
+				}
+				inserted, _, err := s.store.CleanupIntents().Insert(ctx, rec)
+				if err != nil {
+					rep.addError(fmt.Errorf("archive %s entry %s: %w", id, e.Name, err))
+					continue
+				}
+				entryRep.Result = "queued"
 				rep.ArchiveEntries = append(rep.ArchiveEntries, entryRep)
-				continue
+				rep.CleanupIntents = append(rep.CleanupIntents, inserted.IntentID)
+				s.logger.Info().Str("scope", "archive_entry").Str("archive_id", id).Str("path", e.Name).Msg("retention: archive entry queued for cleanup")
+				s.writeAudit(rep, fmt.Sprintf("scope=archive_entry archive_id=%s path=%s size=%d result=queued", id, e.Name, e.Size))
 			}
-			rec := &store.CleanupIntentRecord{
-				IntentID:   "ci-" + uuid.NewString(),
-				DedupeKey:  "archive_entry:" + id + ":" + e.Name,
-				Kind:       store.CleanupKindArchiveEntry,
-				ArchiveID:  id,
-				TargetPath: e.Name,
-				State:      store.CleanupIntentPending,
-			}
-			inserted, _, err := s.store.CleanupIntents().Insert(ctx, rec)
-			if err != nil {
-				rep.addError(fmt.Errorf("archive %s entry %s: %w", id, e.Name, err))
-				continue
-			}
-			entryRep.Result = "queued"
-			rep.ArchiveEntries = append(rep.ArchiveEntries, entryRep)
-			rep.CleanupIntents = append(rep.CleanupIntents, inserted.IntentID)
-			s.logger.Info().Str("scope", "archive_entry").Str("archive_id", id).Str("path", e.Name).Msg("retention: archive entry queued for cleanup")
-			s.writeAudit(rep, fmt.Sprintf("scope=archive_entry archive_id=%s path=%s size=%d result=queued", id, e.Name, e.Size))
 		}
 	}
+}
+
+type archiveRetentionRule struct {
+	glob     string
+	period   time.Duration
+	keepLast int
 }
 
 func normalizePath(p string) string {

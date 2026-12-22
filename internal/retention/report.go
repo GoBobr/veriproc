@@ -13,6 +13,7 @@ type Report struct {
 	WorkingRoots   []string             `json:"working_roots,omitempty"`
 	OrphanRoots    []string             `json:"orphan_roots,omitempty"`
 	ArchiveEntries []ArchiveEntryReport `json:"archive_entries,omitempty"`
+	ArchiveKept    []ArchiveKeptReport  `json:"archive_kept,omitempty"`
 	Stations       []StationReport      `json:"stations,omitempty"`
 	Skipped        []SkippedItem        `json:"skipped,omitempty"`
 	CleanupIntents []string             `json:"cleanup_intents,omitempty"`
@@ -39,6 +40,15 @@ type ArchiveEntryReport struct {
 	ModTime   time.Time `json:"mod_time,omitempty"`
 	IsDir     bool      `json:"is_dir,omitempty"`
 	Result    string    `json:"result,omitempty"`
+}
+
+// ArchiveKeptReport describes an expired rolling-archive entry retained by a
+// keep_last floor.
+type ArchiveKeptReport struct {
+	ArchiveID string    `json:"archive_id"`
+	Path      string    `json:"path"`
+	ModTime   time.Time `json:"mod_time,omitempty"`
+	Reason    string    `json:"reason"`
 }
 
 // SkippedItem records an expired item skipped because it is not eligible.

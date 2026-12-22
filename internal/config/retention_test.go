@@ -91,6 +91,74 @@ retention:
 	}
 }
 
+func TestRetentionConfig_RollingOverridesAndKeepLast(t *testing.T) {
+	cfg, err := loadYAML(t, `instance_id: test
+retention:
+  schedule: "0 0 3 * * *"
+  scheduler_enabled: false
+rolling_archives:
+  ra:
+    path: /tmp/ra
+    mode: read_write
+    retention:
+      enabled: true
+      period: 14d
+      basis: mtime
+      keep_last: 2
+      overrides:
+        - glob: "*SRFMAP_AX*"
+          period: 400d
+          keep_last: 1
+        - glob: "*WATREF_AX*"
+          keep_last: 3
+`)
+	if err != nil {
+		t.Fatalf("valid overrides rejected: %v", err)
+	}
+	r := cfg.RollingArchives["ra"].Retention
+	if r.KeepLastValue() != 2 {
+		t.Fatalf("top-level keep_last = %d, want 2", r.KeepLastValue())
+	}
+	if len(r.Overrides) != 2 {
+		t.Fatalf("overrides = %+v", r.Overrides)
+	}
+	if r.Overrides[0].Glob != "*SRFMAP_AX*" || r.Overrides[0].Period != "400d" || r.Overrides[0].KeepLast == nil || *r.Overrides[0].KeepLast != 1 {
+		t.Fatalf("override[0] = %+v", r.Overrides[0])
+	}
+	if r.Overrides[1].Glob != "*WATREF_AX*" || r.Overrides[1].Period != "" || r.Overrides[1].KeepLast == nil || *r.Overrides[1].KeepLast != 3 {
+		t.Fatalf("override[1] = %+v", r.Overrides[1])
+	}
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"negative top keep_last", "      keep_last: -1\n", "keep_last"},
+		{"negative override keep_last", "      overrides:\n        - glob: \"*X*\"\n          keep_last: -2\n", "keep_last"},
+		{"empty glob", "      overrides:\n        - glob: \"\"\n          keep_last: 1\n", "glob"},
+		{"malformed glob", "      overrides:\n        - glob: \"[bad\"\n          keep_last: 1\n", "glob"},
+		{"invalid override period", "      overrides:\n        - glob: \"*X*\"\n          period: nope\n", "period"},
+	}
+	for _, tc := range cases {
+		_, err := loadYAML(t, `instance_id: test
+retention:
+  schedule: "0 0 3 * * *"
+  scheduler_enabled: false
+rolling_archives:
+  ra:
+    path: /tmp/ra
+    mode: read_write
+    retention:
+      enabled: true
+      period: 14d
+`+tc.body)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err = %v, want containing %q", tc.name, err, tc.want)
+		}
+	}
+}
+
 func TestRetentionConfig_LogDirValidation(t *testing.T) {
 	base := t.TempDir()
 	if _, err := loadYAML(t, `instance_id: test

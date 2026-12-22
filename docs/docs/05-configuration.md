@@ -377,7 +377,7 @@ name with the `rolling:<name>` selector.
 | Key           | Meaning                                                                                                                                                                               |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `path`      | Filesystem location of the archive root.                                                                                                                                              |
-| `retention` | Legacy scalar label (non-enforcing no-op, e.g. `keep-fixtures`) **or** structured retention mapping `{enabled, period, basis}`. Structured policies are opt-in per archive. |
+| `retention` | Legacy scalar label (non-enforcing no-op, e.g. `keep-fixtures`) **or** structured retention mapping `{enabled, period, basis, keep_last, overrides}`. Structured policies are opt-in per archive. |
 | `mode`      | `read_write` or `read_only` access intent. Active retention on a `read_only` archive is rejected.                                                                               |
 
 ```yaml
@@ -421,6 +421,11 @@ rolling_archives:
       enabled: true
       period: 28d
       basis: mtime                   # top-level entry modification time
+      keep_last: 0                   # newest N retained per rule; 0 = disabled
+      overrides:                     # first matching filename glob wins
+        - glob: "*SRFMAP_AX*"
+          period: 400d               # deviation from the archive period
+          keep_last: 1               # always retain the newest annual map
   static-aux:
     path: /var/lib/veriproc/aux
     mode: read_only
@@ -445,6 +450,13 @@ Rules and validation:
   default. `enabled: false` keeps that archive untouched. Only `basis: mtime` is
   supported in this version, and active policies on `mode: read_only` archives fail
   validation.
+- Rolling `keep_last` is a non-negative integer (default `0`, disabled). Within the
+  entries matched by a rule, the newest `N` by mtime are retained even when expired.
+- Rolling `overrides` are matched in order against the top-level entry filename
+  (`path.Match` globs); the first match wins and unmatched entries use the
+  top-level `period`/`keep_last`. An override may set `period` and/or `keep_last`;
+  omitted fields fall back to the top-level policy. Invalid globs, negative
+  `keep_last`, or invalid override periods fail validation.
 - `storage.log_dir` must not be inside `working_root_base` or an opted-in archive
   root. Without `log_dir`, retention summaries go to daemon stdout only and no
   `retention.log` file is created.

@@ -435,6 +435,101 @@ func TestRetention_RollingArchiveAndMetadataPreserved(t *testing.T) {
 	}
 }
 
+func intPtr(v int) *int { return &v }
+
+func TestRetention_RollingArchiveOverridesAndKeepLast(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	base := filepath.Join(t.TempDir(), "working")
+	raRoot := filepath.Join(t.TempDir(), "ra")
+	cfg := &config.Config{
+		Storage: config.PathsConfig{WorkingRootBase: base, LogDir: filepath.Join(t.TempDir(), "logs")},
+		Retention: &config.RetentionConfig{
+			Schedule:     "0 0 3 * * *",
+			WorkingRoots: &config.WorkingRootsRetention{Period: "24h"},
+		},
+		RollingArchives: map[string]config.RollingArchive{
+			"ra": {
+				Path: raRoot,
+				Mode: "read_write",
+				Retention: config.RollingArchiveRetention{
+					Period:   "14d",
+					KeepLast: intPtr(0),
+					Overrides: []config.RollingArchiveRetentionOverride{
+						{Glob: "*SRFMAP_AX*", Period: "400d", KeepLast: intPtr(1)},
+						{Glob: "*WATREF_AX*", KeepLast: intPtr(1)},
+						{Glob: "*ZERO_AX*", KeepLast: intPtr(0)},
+					},
+				},
+			},
+		},
+	}
+	e := newEnv(t, cfg, &fakeStations{ids: []string{"s"}}, now)
+	if err := os.MkdirAll(raRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]time.Time{
+		"s_old_SRFMAP_AX.tar": now.Add(-10000 * time.Hour), // expired even under 400d
+		"s_mid_SRFMAP_AX.tar": now.Add(-5000 * time.Hour),  // kept by 400d period deviation
+		"w_old_WATREF_AX.tar": now.Add(-40 * 24 * time.Hour),
+		"w_new_WATREF_AX.tar": now.Add(-20 * 24 * time.Hour), // kept by keep_last floor
+		"z_old_ZERO_AX.tar":   now.Add(-40 * 24 * time.Hour), // keep_last 0 disables floor
+		"unmatched_old.tar":   now.Add(-40 * 24 * time.Hour), // top-level policy
+	}
+	for name, when := range files {
+		p := filepath.Join(raRoot, name)
+		if err := os.WriteFile(p, []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		oldTimes(t, p, when)
+	}
+
+	dry, err := e.svc.RunNow(context.Background(), retention.RunOptions{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dry.ArchiveEntries) != 4 {
+		t.Fatalf("dry archive entries = %+v, want 4", dry.ArchiveEntries)
+	}
+	if len(dry.ArchiveKept) != 1 || dry.ArchiveKept[0].Path != "w_new_WATREF_AX.tar" || dry.ArchiveKept[0].Reason != "keep_last" {
+		t.Fatalf("dry archive kept = %+v", dry.ArchiveKept)
+	}
+	if len(e.intents()) != 0 {
+		t.Fatalf("dry run created intents: %+v", e.intents())
+	}
+
+	rep, err := e.svc.RunNow(context.Background(), retention.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.ArchiveEntries) != 4 || len(rep.ArchiveKept) != 1 {
+		t.Fatalf("report entries=%+v kept=%+v", rep.ArchiveEntries, rep.ArchiveKept)
+	}
+	wantRemoved := map[string]bool{
+		"s_old_SRFMAP_AX.tar": true,
+		"w_old_WATREF_AX.tar": true,
+		"z_old_ZERO_AX.tar":   true,
+		"unmatched_old.tar":   true,
+	}
+	for _, ae := range rep.ArchiveEntries {
+		if !wantRemoved[ae.Path] {
+			t.Fatalf("unexpected removal %q", ae.Path)
+		}
+	}
+	if n := e.drainCleanup(); n != 4 {
+		t.Fatalf("cleanup processed = %d, want 4", n)
+	}
+	for name := range wantRemoved {
+		if _, err := os.Stat(filepath.Join(raRoot, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected removed %s: %v", name, err)
+		}
+	}
+	for _, name := range []string{"s_mid_SRFMAP_AX.tar", "w_new_WATREF_AX.tar"} {
+		if _, err := os.Stat(filepath.Join(raRoot, name)); err != nil {
+			t.Fatalf("expected preserved %s: %v", name, err)
+		}
+	}
+}
+
 func TestRetention_OnDemandFiltersDryRunAndSchedulerDisabled(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	base := filepath.Join(t.TempDir(), "working")

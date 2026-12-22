@@ -18,6 +18,12 @@ type retentionArchiveEntry struct {
 	Result    string `json:"result"`
 }
 
+type retentionArchiveKept struct {
+	ArchiveID string `json:"archive_id"`
+	Path      string `json:"path"`
+	Reason    string `json:"reason"`
+}
+
 type retentionSkippedItem struct {
 	StationID string `json:"station_id"`
 	TaskID    string `json:"task_id"`
@@ -32,6 +38,7 @@ type retentionReport struct {
 	WorkingRoots   []string                `json:"working_roots"`
 	OrphanRoots    []string                `json:"orphan_roots"`
 	ArchiveEntries []retentionArchiveEntry `json:"archive_entries"`
+	ArchiveKept    []retentionArchiveKept  `json:"archive_kept"`
 	Skipped        []retentionSkippedItem  `json:"skipped"`
 	CleanupIntents []string                `json:"cleanup_intents"`
 	Errors         []string                `json:"errors"`
@@ -158,6 +165,9 @@ func (c *client) renderRetentionReport(rep *retentionReport, raw []byte) {
 		fmt.Fprintf(tw, "archive entries queued\t%d\n", len(rep.ArchiveEntries))
 		fmt.Fprintf(tw, "cleanup intents\t%d\n", len(rep.CleanupIntents))
 	}
+	if len(rep.ArchiveKept) > 0 {
+		fmt.Fprintf(tw, "archive entries kept\t%d\n", len(rep.ArchiveKept))
+	}
 	if len(rep.Skipped) > 0 {
 		fmt.Fprintf(tw, "skipped\t%d\n", len(rep.Skipped))
 	}
@@ -185,6 +195,19 @@ func (c *client) renderRetentionReport(rep *retentionReport, raw []byte) {
 		})
 		for _, e := range entries {
 			fmt.Fprintf(c.stdout, "  %s\t%s\n", e.ArchiveID, e.Path)
+		}
+	}
+	if len(rep.ArchiveKept) > 0 {
+		fmt.Fprintln(c.stdout, "\narchive entries kept:")
+		kept := append([]retentionArchiveKept(nil), rep.ArchiveKept...)
+		sort.SliceStable(kept, func(i, j int) bool {
+			if kept[i].ArchiveID == kept[j].ArchiveID {
+				return kept[i].Path < kept[j].Path
+			}
+			return kept[i].ArchiveID < kept[j].ArchiveID
+		})
+		for _, e := range kept {
+			fmt.Fprintf(c.stdout, "  %s\t%s\t%s\n", e.ArchiveID, e.Path, e.Reason)
 		}
 	}
 	if len(rep.Skipped) > 0 {

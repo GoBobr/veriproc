@@ -44,6 +44,13 @@
 - [x] 7.1 Add an end-to-end test spanning config, migration, retention sweep, cleanup intents, working-root/orphan deletion, rolling archive entry deletion, retention.log/stdout output, and on-demand dry-run/station-filter behavior; verify the test passes and all requirement scenarios above are exercised.
 - [x] 7.2 Run the full Go test suite (`go test ./...`), `openspec validate --strict add-scoped-retention`, and docs tests; fix regressions and confirm no existing retention-disabled or cleaner behavior changes.
 
+## 8. Rolling archive retention overrides and keep_last
+
+- [x] 8.1 Add per-archive top-level `keep_last` and ordered glob `overrides` (`glob`, optional `period`, `keep_last`) to `rolling_archives.<id>.retention` config parsing and validation; verify config tests cover Requirement: Rolling archive retention overrides and keep_last, Scenario: Invalid override rejected.
+- [x] 8.2 Apply first-match glob overrides and the `keep_last` floor in rolling archive sweeps with per-rule newest-by-mtime protection and top-level fallback; verify service tests cover Scenarios: Glob override applies period deviation, Glob override keep_last keeps newest matched, Unmatched entries use top-level policy, and keep_last zero disables floor.
+- [x] 8.3 Surface kept-by-`keep_last` entries in retention report and CLI with reason; verify service and CLI tests cover Scenario: Kept entries reported.
+- [x] 8.4 Document `keep_last` and glob overrides in `docs/docs/05-configuration.md` and `docs/docs/11-operations.md`; verify `go test ./docs/...` passes.
+
 ## Workflow follow-up
 
 - Archive the change after review and implementation are complete.

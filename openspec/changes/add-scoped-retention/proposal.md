@@ -22,6 +22,10 @@ hard-wired to direct `os.RemoveAll` calls.
 - Add optional per-rolling-archive structured `retention:` policies under
   `rolling_archives.<id>`; there is no global rolling-archive default. Legacy
   scalar values such as `keep-fixtures` remain accepted as no-op policy labels.
+- Allow per-archive rolling retention `overrides` matched by filename glob, each
+  carrying an optional deviating `period` and a `keep_last` floor that always
+  retains the newest N matched entries by mtime; unmatched entries use the
+  archive's top-level policy.
 - Delete only terminal tasks older than the effective period, skip active or
   stuck work, remove associated runs/rows/working roots without cross-station
   cascading into descendants that have their own retained period, and optionally

@@ -34,6 +34,7 @@ func newRetentionCLIServer(t *testing.T, failValidation bool) *retentionCLIServe
 				"dry_run": true, "tasks_removed": 1, "runs_removed": 1,
 				"working_roots":   []string{"/work/r1"},
 				"archive_entries": []map[string]any{{"archive_id": "ra", "path": "old.tar"}},
+				"archive_kept":    []map[string]any{{"archive_id": "ra", "path": "keep.tar", "reason": "keep_last"}},
 			})
 			return
 		}
@@ -60,7 +61,7 @@ func TestCLI_RetentionDryRunAndStationFilter(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("exit = %d stderr=%s", code, errs)
 	}
-	for _, want := range []string{"tasks to remove", "/work/r1", "ra", "old.tar"} {
+	for _, want := range []string{"tasks to remove", "/work/r1", "ra", "old.tar", "archive entries kept", "keep.tar", "keep_last"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("stdout missing %q:\n%s", want, out)
 		}

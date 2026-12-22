@@ -190,6 +190,64 @@ MUST be swept. Watcher state outside `working_root_base` MUST NOT be modified.
 - **WHEN** retention runs
 - **THEN** no file in the watcher state directory is modified or deleted
 
+### Requirement: Rolling archive retention overrides
+A structured rolling-archive retention policy MAY declare an ordered list of
+`overrides`, each with a filename `glob` and optional `period`. The first
+matching override applies to an entry; unmatched entries use the top-level
+`period`. Omitted override fields fall back to the top-level value. Invalid
+glob patterns or invalid override periods MUST fail configuration validation.
+
+#### Scenario: Glob override applies period deviation
+- **GIVEN** an archive with top-level `period: 14d` and an override glob
+  `*SRFMAP_AX*` with `period: 400d`, and a 30-day-old matching file plus an
+  unmatched 30-day-old file
+- **WHEN** rolling retention runs
+- **THEN** the matching file is kept by the override period and the unmatched
+  file is scheduled for removal
+
+#### Scenario: Unmatched entries use top-level policy
+- **GIVEN** a top-level policy with `period: 14d` and `keep_last: 0` and an
+  expired entry matching no override glob
+- **WHEN** rolling retention runs
+- **THEN** the unmatched entry is scheduled for removal
+
+#### Scenario: Invalid override rejected
+- **GIVEN** an archive retention override with a malformed glob or an invalid
+  `period`
+- **WHEN** configuration validation runs
+- **THEN** validation fails with a diagnostic identifying the invalid override
+  field
+
+### Requirement: Rolling archive keep_last floor
+A structured rolling-archive retention policy MAY declare `keep_last`, a
+non-negative integer at archive level or per override, where `0` disables the
+floor and `N` retains the newest `N` matched entries by modification time even
+when expired. Negative values MUST fail validation. Dry-run and sweep reports
+MUST list entries retained only because of `keep_last`, with a reason.
+
+#### Scenario: Glob override keep_last keeps newest matched
+- **GIVEN** an override glob `*WATREF_AX*` with `keep_last: 1` and two expired
+  matching files with different modification times
+- **WHEN** rolling retention runs
+- **THEN** the newest matching file is kept and the older matching file is
+  scheduled for removal
+
+#### Scenario: keep_last zero disables floor
+- **GIVEN** an override with `keep_last: 0` and expired matching entries
+- **WHEN** rolling retention runs
+- **THEN** all expired matching entries are scheduled for removal
+
+#### Scenario: Negative keep_last rejected
+- **GIVEN** an archive retention policy or override with a negative `keep_last`
+- **WHEN** configuration validation runs
+- **THEN** validation fails with a diagnostic naming `keep_last`
+
+#### Scenario: Kept entries reported
+- **GIVEN** an expired entry retained by a `keep_last` floor
+- **WHEN** a dry-run or real sweep runs
+- **THEN** the report lists the entry as kept with a `keep_last` reason and no
+  cleanup intent is created for it
+
 ### Requirement: Rolling archive retention execution
 Rolling retention MUST inspect only top-level entries directly under each
 opted-in archive root and remove entries older than the archive period using

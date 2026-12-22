@@ -8,9 +8,12 @@ All runtime state is written under the git-ignored
 - **Central working-root policy:** `14d` for all stations.
 - **Station override:** `retDemo` expires after `7d`; `retKeep` sets
   `retention.enabled: false` and keeps its tasks forever.
-- **Rolling archive policy:** `demo-ra` opts in with `basis: mtime` and `14d`;
-  `legacy-aux` keeps a legacy scalar `retention: keep-fixtures` label and is
-  treated as a no-op.
+- **Rolling archive policy:** `demo-ra` opts in with `basis: mtime` and `14d`.
+  It also demonstrates filename-glob `overrides`: `*SRFMAP_AX*` gets a `400d`
+  period and `keep_last: 1`, while `*WATREF_AX*` keeps the newest two matching
+  entries regardless of age. Unmatched entries use the top-level `14d` policy
+  with no floor. `legacy-aux` keeps a legacy scalar `retention: keep-fixtures`
+  label and is treated as a no-op.
 - **Scheduler staged rollout:** `scheduler_enabled: false` keeps automatic
   sweeps off while `veriproc retention run` remains available; the schedule is
   still validated.
@@ -59,6 +62,12 @@ unreferenced directory under `working-roots/`, restart the daemon, and run:
 ./bin/veriproc retention run --force
 cat sandbox/data/retention-example/logs/retention.log
 ```
+
+To exercise the glob overrides and `keep_last` floor, add top-level files such
+as `*SRFMAP_AX*.tar` (30 days old: kept by the `400d` override period) and three
+`*WATREF_AX*.tar` files aged 20/30/40 days (the newest two stay via
+`keep_last: 2`, the oldest is removed). The dry-run report lists retained
+entries under `archive_kept` with reason `keep_last`.
 
 The dry run reports projected work without DB/FS mutations, cleanup intents, or
 log writes. The real run removes `retDemo`'s task/run and working root plus the

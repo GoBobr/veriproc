@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -33,10 +34,20 @@ type WorkingRootsRetention struct {
 // A scalar string is accepted as a legacy non-enforcing label. A mapping opts
 // the archive into retention explicitly.
 type RollingArchiveRetention struct {
-	LegacyLabel string `yaml:"-"`
-	Enabled     *bool  `yaml:"enabled,omitempty"`
-	Period      string `yaml:"period,omitempty"`
-	Basis       string `yaml:"basis,omitempty"`
+	LegacyLabel string                            `yaml:"-"`
+	Enabled     *bool                             `yaml:"enabled,omitempty"`
+	Period      string                            `yaml:"period,omitempty"`
+	Basis       string                            `yaml:"basis,omitempty"`
+	KeepLast    *int                              `yaml:"keep_last,omitempty"`
+	Overrides   []RollingArchiveRetentionOverride `yaml:"overrides,omitempty"`
+}
+
+// RollingArchiveRetentionOverride is one ordered filename-glob override within
+// a rolling archive's structured retention policy.
+type RollingArchiveRetentionOverride struct {
+	Glob     string `yaml:"glob"`
+	Period   string `yaml:"period,omitempty"`
+	KeepLast *int   `yaml:"keep_last,omitempty"`
 }
 
 // UnmarshalYAML supports both the legacy scalar label form and the structured
@@ -71,7 +82,15 @@ func (r RollingArchiveRetention) IsLegacy() bool { return r.LegacyLabel != "" }
 
 // IsConfigured reports whether the value is a structured retention mapping.
 func (r RollingArchiveRetention) IsConfigured() bool {
-	return !r.IsLegacy() && (r.Enabled != nil || r.Period != "" || r.Basis != "")
+	return !r.IsLegacy() && (r.Enabled != nil || r.Period != "" || r.Basis != "" || r.KeepLast != nil || len(r.Overrides) > 0)
+}
+
+// KeepLastValue returns the configured keep_last floor, defaulting to 0.
+func (r RollingArchiveRetention) KeepLastValue() int {
+	if r.KeepLast == nil {
+		return 0
+	}
+	return *r.KeepLast
 }
 
 // EnabledValue returns whether a structured policy is enabled (default true).
@@ -164,6 +183,25 @@ func (c *Config) validateRetention() error {
 		basis := strings.ToLower(strings.TrimSpace(r.Basis))
 		if basis != "" && basis != "mtime" {
 			return fmt.Errorf("config: rolling_archives.%s.retention.basis %q invalid; supported value is %q", id, r.Basis, "mtime")
+		}
+		if r.KeepLast != nil && *r.KeepLast < 0 {
+			return fmt.Errorf("config: rolling_archives.%s.retention.keep_last must be a non-negative integer", id)
+		}
+		for i, ov := range r.Overrides {
+			if strings.TrimSpace(ov.Glob) == "" {
+				return fmt.Errorf("config: rolling_archives.%s.retention.overrides[%d].glob must not be empty", id, i)
+			}
+			if _, err := path.Match(ov.Glob, "probe"); err != nil {
+				return fmt.Errorf("config: rolling_archives.%s.retention.overrides[%d].glob %q invalid: %w", id, i, ov.Glob, err)
+			}
+			if ov.KeepLast != nil && *ov.KeepLast < 0 {
+				return fmt.Errorf("config: rolling_archives.%s.retention.overrides[%d].keep_last must be a non-negative integer", id, i)
+			}
+			if strings.TrimSpace(ov.Period) != "" {
+				if _, err := duration.ParsePositive(ov.Period); err != nil {
+					return fmt.Errorf("config: rolling_archives.%s.retention.overrides[%d].period %q invalid: %w", id, i, ov.Period, err)
+				}
+			}
 		}
 		if r.EnabledValue() {
 			if strings.TrimSpace(r.Period) == "" {

@@ -163,8 +163,10 @@ veriproc retention run --force                      # execute after preview, no 
 
 Rolling archive cleanup is opt-in per archive and uses top-level entry mtime; old
 nested files inside a young top-level directory are not independently removed.
-Rolling cleanup removes filesystem bytes only — artifact and publication metadata rows
-stay intact. Working-root retention selects terminal tasks older than the effective
+Filename-glob `overrides` can deviate the period and `keep_last` floor per rule so
+long-cadence products (for example an annual `SRFMAP_AX`) always retain their newest
+entries; matched entries are shown in the report under `archive_kept`. Rolling cleanup
+removes filesystem bytes only — artifact and publication metadata rows stay intact. Working-root retention selects terminal tasks older than the effective
 station period, skips active tasks, purges selected tasks/runs non-cascading so
 unexpired descendants survive (nullable references are cleared), and sweeps only
 unreferenced old directories directly under `working_root_base`. Watcher state outside

@@ -134,8 +134,9 @@ find sandbox/rolling-archives -maxdepth 2 -type f | sort
 A standalone, stub-executor example lives in
 [`sandbox/retention-example/`](retention-example/README.md). Its instance config
 demonstrates central working-root retention, a per-station period override and
-opt-out, per-archive rolling retention, legacy scalar labels, audit logging,
-and `scheduler_enabled: false` with manual `veriproc retention run` sweeps.
+opt-out, per-archive rolling retention with filename-glob overrides and a
+`keep_last` floor, legacy scalar labels, audit logging, and
+`scheduler_enabled: false` with manual `veriproc retention run` sweeps.
 Runtime data stays under the git-ignored `sandbox/data/retention-example/`.
 
 ## Fixture Data

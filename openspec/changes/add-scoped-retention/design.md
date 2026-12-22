@@ -71,8 +71,15 @@ Rolling-archive config gets a structured `retention` value supporting both
 legacy scalar strings and a mapping. Implement a custom `UnmarshalYAML` type:
 
 - scalar string -> legacy label, no policy (keeps `keep-fixtures` compatible);
-- mapping -> `{enabled *bool, period, basis}` with `basis` accepted only as
-  `mtime` in this change; active policy requires positive `period`;
+- mapping -> `{enabled *bool, period, basis, keep_last, overrides}` with `basis`
+  accepted only as `mtime` in this change; active policy requires positive
+  `period`;
+- `keep_last` (optional non-negative int, default 0) is the number of newest
+  entries per rule that are retained even when expired; `0` disables the floor;
+- `overrides` is an ordered list of `{glob, period, keep_last}` entries matched
+  against the top-level entry filename with `path.Match`; first match wins,
+  omitted fields fall back to the top-level policy, invalid globs/periods or
+  negative counts fail validation;
 - active mapping on `mode: read_only` is rejected at validation.
 
 Station config adds optional `Retention *StationRetention` (`enabled *bool`,
@@ -126,9 +133,15 @@ with `errors.Join`/logging so one failure does not abort the sweep.
   scanner enumerates only top-level entries (files/directories/symlinks) with
   name, kind, size, mtime. Missing/unreadable root produces a scope error and
   continues with other archives.
-- Select entries with `mtime <= now - period`; create cleanup intent keyed by
-  archive ID + relative entry path; worker removes entry recursively only when
-  under the configured archive root.
+- Resolve each entry's effective rule by matching its name against the ordered
+  `overrides` globs (first match wins), falling back to the top-level policy.
+  An entry is expired when `mtime <= now - effective_period`.
+- Within each rule's matched set, sort entries by mtime descending and protect
+  the newest `keep_last` entries from deletion even when expired, recording them
+  in the report with a `keep_last` reason.
+- Select remaining expired entries; create cleanup intent keyed by archive ID +
+  relative entry path; worker removes entry recursively only when under the
+  configured archive root.
 - Rolling cleanup deletes filesystem entries only; artifact/publication rows are
   untouched. The control-plane audit records archive ID/path/result in cleanup
   intent attempts and `retention.log`.
