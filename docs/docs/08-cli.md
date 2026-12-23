@@ -305,8 +305,9 @@ veriproc retention run [--dry-run] [--station STATION_ID] [--force]
 Without `--dry-run` the command first requests a dry-run preview, prints it, and asks
 for confirmation unless `--force` is set. The real sweep returns the structured report
 in the selected global output mode (`table`, `json`, or `yaml`). API validation errors
-map to exit code 3 as usual. Retention remains available with
-`retention.scheduler_enabled: false`.
+map to exit code 3 as usual; infrastructure preflight failures (HTTP 503
+`dependency_unavailable`) map to exit code 7 and perform no destructive cleanup.
+Retention remains available with `retention.scheduler_enabled: false`.
 
 ```bash
 veriproc retention run --dry-run

@@ -28,6 +28,12 @@ existing CLI requirements.
 - **THEN** it first requests a dry-run preview and prompts for confirmation
   before the destructive request; with `--force` it skips the prompt
 
+#### Scenario: Retention command surfaces preflight error
+- **GIVEN** the API returns a service-unavailable retention preflight failure
+- **WHEN** `retention run` receives the response
+- **THEN** the CLI writes the error to stderr and exits with the existing
+  unavailable exit code without performing destructive cleanup
+
 #### Scenario: Retention command surfaces API validation error
 - **GIVEN** the API rejects a retention request with a validation error
 - **WHEN** `retention run` receives the response

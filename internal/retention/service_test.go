@@ -40,6 +40,10 @@ type testEnv struct {
 }
 
 func newEnv(t *testing.T, cfg *config.Config, stationsSrc *fakeStations, now time.Time) *testEnv {
+	return newEnvWithScanner(t, cfg, stationsSrc, now, nil)
+}
+
+func newEnvWithScanner(t *testing.T, cfg *config.Config, stationsSrc *fakeStations, now time.Time, scanner retention.Scanner) *testEnv {
 	t.Helper()
 	st, err := store.Open("sqlite://" + filepath.Join(t.TempDir(), "ret.db"))
 	if err != nil {
@@ -53,6 +57,7 @@ func newEnv(t *testing.T, cfg *config.Config, stationsSrc *fakeStations, now tim
 		Store:    st,
 		Config:   cfg,
 		Stations: stationsSrc,
+		Scanner:  scanner,
 		Logger:   zerolog.Nop(),
 		Clock:    func() time.Time { return now },
 	})
@@ -672,9 +677,10 @@ func TestRetention_AbsentPolicyAndNoEnabledScopeNoop(t *testing.T) {
 	}
 }
 
-func TestRetention_LogWriteFailureDoesNotReverseCleanup(t *testing.T) {
+func TestRetention_PreflightFailureAbortsBeforeCleanup(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	base := filepath.Join(t.TempDir(), "working")
+	raRoot := filepath.Join(t.TempDir(), "ra")
 	blocked := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(blocked, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
@@ -685,21 +691,130 @@ func TestRetention_LogWriteFailureDoesNotReverseCleanup(t *testing.T) {
 			Schedule:     "0 0 3 * * *",
 			WorkingRoots: &config.WorkingRootsRetention{Period: "24h"},
 		},
+		RollingArchives: map[string]config.RollingArchive{
+			"ra": {Path: raRoot, Mode: "read_write", Retention: config.RollingArchiveRetention{Period: "24h"}},
+		},
 	}
 	e := newEnv(t, cfg, &fakeStations{ids: []string{"s"}}, now)
-	e.seedTask("s", "t-old", "completed", now.Add(-48*time.Hour), "r-old", filepath.Join(base, "r-old"), "complete", "")
-	rep, err := e.svc.RunNow(context.Background(), retention.RunOptions{})
-	if err != nil {
+	root := filepath.Join(base, "r-old")
+	e.seedTask("s", "t-old", "completed", now.Add(-48*time.Hour), "r-old", root, "complete", "")
+	if err := os.MkdirAll(raRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.st.Tasks().Get(context.Background(), "t-old"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("task not removed: %v", err)
+	oldArchive := filepath.Join(raRoot, "old.tar")
+	if err := os.WriteFile(oldArchive, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if len(e.intents()) != 1 {
-		t.Fatalf("intent not persisted: %+v", e.intents())
+	oldTime := now.Add(-48 * time.Hour)
+	if err := os.Chtimes(oldArchive, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	// Dry-run must not touch log infrastructure and still reports planned work.
+	dry, err := e.svc.RunNow(ctx, retention.RunOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry run failed on unwritable log dir: %v", err)
+	}
+	if dry.TasksRemoved != 1 || len(dry.ArchiveEntries) != 1 {
+		t.Fatalf("dry report = %+v", dry)
+	}
+
+	rep, err := e.svc.RunNow(ctx, retention.RunOptions{})
+	if !errors.Is(err, retention.ErrInfrastructure) {
+		t.Fatalf("err = %v, want ErrInfrastructure", err)
+	}
+	if !strings.Contains(err.Error(), "audit log") || !strings.Contains(err.Error(), "not writable") {
+		t.Fatalf("error lacks actionable log diagnostic: %v", err)
+	}
+	if rep == nil || len(rep.CleanupIntents) != 0 {
+		t.Fatalf("report after preflight failure = %+v", rep)
+	}
+	if _, err := e.st.Tasks().Get(ctx, "t-old"); err != nil {
+		t.Fatalf("preflight failure removed task: %v", err)
+	}
+	if _, err := os.Stat(root); err != nil {
+		t.Fatalf("preflight failure removed working root: %v", err)
+	}
+	if _, err := os.Stat(oldArchive); err != nil {
+		t.Fatalf("preflight failure removed archive entry: %v", err)
+	}
+	if len(e.intents()) != 0 {
+		t.Fatalf("preflight failure created intents: %+v", e.intents())
+	}
+}
+
+type sabotageAuditScanner struct {
+	retention.LocalScanner
+	logDir    string
+	sabotaged bool
+}
+
+func (s *sabotageAuditScanner) ScanArchiveEntries(ctx context.Context, archiveID, root string) ([]retention.ArchiveEntry, error) {
+	if !s.sabotaged {
+		path := filepath.Join(s.logDir, "retention.log")
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		if err := os.Mkdir(path, 0o755); err != nil {
+			return nil, err
+		}
+		s.sabotaged = true
+	}
+	return s.LocalScanner.ScanArchiveEntries(ctx, archiveID, root)
+}
+
+func TestRetention_PostPreflightLogWriteFailureDoesNotReverseCleanup(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	base := filepath.Join(t.TempDir(), "working")
+	raRoot := filepath.Join(t.TempDir(), "ra")
+	logDir := filepath.Join(t.TempDir(), "logs")
+	cfg := &config.Config{
+		Storage: config.PathsConfig{WorkingRootBase: base, LogDir: logDir},
+		Retention: &config.RetentionConfig{
+			Schedule:     "0 0 3 * * *",
+			WorkingRoots: &config.WorkingRootsRetention{Period: "24h"},
+		},
+		RollingArchives: map[string]config.RollingArchive{
+			"ra": {Path: raRoot, Mode: "read_write", Retention: config.RollingArchiveRetention{Period: "24h"}},
+		},
+	}
+	scanner := &sabotageAuditScanner{LocalScanner: retention.LocalScanner{}, logDir: logDir}
+	e := newEnvWithScanner(t, cfg, &fakeStations{ids: []string{"s"}}, now, scanner)
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(raRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldArchive := filepath.Join(raRoot, "old.tar")
+	if err := os.WriteFile(oldArchive, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := now.Add(-48 * time.Hour)
+	if err := os.Chtimes(oldArchive, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := e.svc.RunNow(context.Background(), retention.RunOptions{})
+	if err != nil {
+		t.Fatalf("post-preflight log failure returned error: %v", err)
+	}
+	if len(rep.CleanupIntents) != 1 || len(e.intents()) != 1 {
+		t.Fatalf("cleanup intent not persisted: rep=%+v intents=%+v", rep, e.intents())
 	}
 	if len(rep.Errors) == 0 || !strings.Contains(strings.Join(rep.Errors, "\n"), "retention.log") {
 		t.Fatalf("log error not reported: %+v", rep.Errors)
+	}
+	if n := e.drainCleanup(); n != 1 {
+		t.Fatalf("cleanup processed = %d, want 1", n)
+	}
+	if _, err := os.Stat(oldArchive); !os.IsNotExist(err) {
+		t.Fatalf("archive entry not removed despite later log failure: %v", err)
+	}
+	intents := e.intents()
+	if len(intents) != 1 || intents[0].State != store.CleanupIntentCompleted {
+		t.Fatalf("cleanup result not recorded durably: %+v", intents)
 	}
 }
 

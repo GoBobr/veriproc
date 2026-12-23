@@ -122,3 +122,30 @@ func TestCLI_RetentionValidationError(t *testing.T) {
 		t.Fatalf("stderr = %s", errs)
 	}
 }
+
+func TestCLI_RetentionPreflightFailureUnavailable(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/maintenance/retention", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = decodeBody(r, &body)
+		dry, _ := body["dry_run"].(bool)
+		if dry {
+			writeJSON(w, 200, map[string]any{"dry_run": true, "tasks_removed": 1, "runs_removed": 1})
+			return
+		}
+		writeJSON(w, 503, map[string]any{"error": map[string]any{
+			"code":    "dependency_unavailable",
+			"message": "retention infrastructure preflight failed: audit log file is not writable",
+		}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	code, _, errs := runCLITable(t, srv.URL, "retention", "run", "--force")
+	if code != ExitUnavailable {
+		t.Fatalf("exit = %d, want %d stderr=%s", code, ExitUnavailable, errs)
+	}
+	if !strings.Contains(errs, "dependency_unavailable") || !strings.Contains(errs, "preflight failed") {
+		t.Fatalf("stderr = %s", errs)
+	}
+}

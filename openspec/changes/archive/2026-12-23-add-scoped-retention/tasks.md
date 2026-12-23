@@ -51,6 +51,12 @@
 - [x] 8.3 Surface kept-by-`keep_last` entries in retention report and CLI with reason; verify service and CLI tests cover Scenario: Kept entries reported.
 - [x] 8.4 Document `keep_last` and glob overrides in `docs/docs/05-configuration.md` and `docs/docs/11-operations.md`; verify `go test ./docs/...` passes.
 
+## 9. Retention infrastructure preflight
+
+- [x] 9.1 Add audit-log preflight validation and abort non-dry-run sweeps before any DB/FS/intent/audit mutation on failure while keeping dry-run side-effect free; verify service/audit tests cover Requirement: Retention infrastructure preflight, Scenarios: Preflight failure aborts before cleanup, Dry-run skips writable log preflight, and Post-preflight log failure does not reverse cleanup.
+- [x] 9.2 Map preflight failures to HTTP 503 `dependency_unavailable` and CLI unavailable exit behavior; verify HTTP/CLI tests cover the endpoint and command preflight failure scenarios.
+- [x] 9.3 Document preflight behavior in configuration, REST API, CLI, architecture, and operations docs; verify `go test ./docs/...` passes.
+
 ## Workflow follow-up
 
 - Archive the change after review and implementation are complete.

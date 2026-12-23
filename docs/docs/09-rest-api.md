@@ -284,7 +284,10 @@ endpoint requires an `operator` credential (mutating method). The response is th
 structured sweep report: `dry_run`, `tasks_removed`, `runs_removed`,
 `working_roots`, `orphan_roots`, `archive_entries`, `stations`, `skipped`,
 `cleanup_intents`, and `errors`. The endpoint remains available when
-`retention.scheduler_enabled: false`.
+`retention.scheduler_enabled: false`. If non-dry-run infrastructure preflight fails
+(for example `storage.log_dir` or `retention.log` is not writable), the endpoint
+returns `503` with code `dependency_unavailable` before any destructive change;
+`dry_run` skips the writable log preflight.
 
 ## 9.9 Error envelope
 

@@ -177,7 +177,13 @@ inspect the report's `cleanup_intents` and the audit log. If `storage.log_dir` i
 `retention.log` records per-item station/task/run or archive/path outcomes (working-root
 lines include `station_id`, `task_id`, `run_id`; archive lines include `archive_id` and
 relative path) plus sweep summaries. Without `log_dir`, summaries go to daemon stdout
-only. A log write failure is reported but never reverses or delays cleanup state.
+only. Before any non-dry-run sweep mutates state the daemon verifies `log_dir` and
+`retention.log` are writable; if not, the sweep aborts with an infrastructure-preflight
+error (HTTP 503 `dependency_unavailable`, CLI exit 7) and no rows, files, intents, or log
+lines change. Ensure `storage.log_dir` is writable by the daemon (or container) UID/GID,
+for example group-writable `data/logs` in container deployments. Dry-run skips this
+writable preflight. A log write failure after preflight succeeds is reported but never
+reverses or delays cleanup state.
 
 Staged rollout (recommended): configure policies with `scheduler_enabled: false`, run
 `veriproc retention run --dry-run` and review the report, then run manually with

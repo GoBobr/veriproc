@@ -203,6 +203,13 @@ stderr, and exit-code conventions. Existing `veriproc clean` remains unchanged.
 - Add `internal/retention` audit writer appending to
   `<storage.log_dir>/retention.log` with a mutex, best-effort semantics like
   `publication.log`; store intent/attempt rows remain authoritative.
+- Before any non-dry-run sweep mutation, run a retention infrastructure preflight
+  that creates/opens `<storage.log_dir>/retention.log` for append; failure aborts
+  before DB purge, cleanup-intent creation, filesystem cleanup, or audit writes.
+  Dry-run skips writable log preflight to remain strictly side-effect free.
+  Preflight failure maps to HTTP 503 `dependency_unavailable` and CLI unavailable
+  exit code; append failures after a successful preflight remain non-reversing and
+  are reported as sweep errors.
 - Emit structured daemon stdout events for sweep start/end, per-scope/station/
   archive summaries, skips, errors, and recovered results. Detailed per-item
   deletion lines go to `retention.log`; worker logs go to worker stdout.
@@ -230,6 +237,10 @@ stderr, and exit-code conventions. Existing `veriproc clean` remains unchanged.
 - **[Risk] Active task deletion race.** → Selection uses terminal-state and
   active-run checks in the same transaction that purges/enqueues intents;
   skipped tasks are logged.
+- **[Risk] Audit log directory/file permissions or disk issues.** → Preflight
+  checks writability before any destructive sweep mutation and fails fast with an
+  actionable error, while post-preflight append failures stay best-effort and
+  never reverse durable cleanup results.
 
 ## Migration Plan
 

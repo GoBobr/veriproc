@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,6 +23,10 @@ import (
 )
 
 func newRetentionAPI(t *testing.T, withAuth bool) (*httptest.Server, *store.Store, string) {
+	return newRetentionAPIWithConfig(t, withAuth, nil)
+}
+
+func newRetentionAPIWithConfig(t *testing.T, withAuth bool, mutate func(cfg *config.Config)) (*httptest.Server, *store.Store, string) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open("sqlite://" + filepath.Join(t.TempDir(), "retapi.db"))
@@ -39,6 +44,9 @@ func newRetentionAPI(t *testing.T, withAuth bool) (*httptest.Server, *store.Stor
 			SchedulerEnabled: boolPtr(false),
 			WorkingRoots:     &config.WorkingRootsRetention{Period: "24h"},
 		},
+	}
+	if mutate != nil {
+		mutate(cfg)
 	}
 	svc := retention.New(retention.Config{
 		Store: st, Config: cfg, Logger: zerolog.Nop(),
@@ -154,5 +162,49 @@ func TestRetentionAPI_OnDemandExecutes(t *testing.T) {
 	}
 	if _, err := st.Tasks().Get(context.Background(), "t-old"); err == nil {
 		t.Fatal("on-demand sweep did not remove task")
+	}
+}
+
+func TestRetentionAPI_PreflightFailureReturnsUnavailable(t *testing.T) {
+	blocked := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocked, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, st, _ := newRetentionAPIWithConfig(t, false, func(cfg *config.Config) {
+		cfg.Storage.LogDir = blocked
+	})
+
+	resp, err := http.Post(srv.URL+"/api/v1/maintenance/retention", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || errCode(t, body) != "dependency_unavailable" {
+		t.Fatalf("preflight status=%d body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "retention infrastructure preflight failed") ||
+		!strings.Contains(string(body), "audit log") ||
+		!strings.Contains(string(body), "not writable") {
+		t.Fatalf("preflight error body = %s", body)
+	}
+	if _, err := st.Tasks().Get(context.Background(), "t-old"); err != nil {
+		t.Fatalf("preflight failure removed task: %v", err)
+	}
+	if list, err := st.CleanupIntents().List(context.Background()); err != nil || len(list) != 0 {
+		t.Fatalf("preflight failure created intents: list=%+v err=%v", list, err)
+	}
+
+	resp, err = http.Post(srv.URL+"/api/v1/maintenance/retention", "application/json", strings.NewReader(`{"dry_run":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dry-run status = %d", resp.StatusCode)
+	}
+	rep := decodeReport(t, resp.Body)
+	if rep["tasks_removed"].(float64) != 1 {
+		t.Fatalf("dry-run report = %#v", rep)
 	}
 }

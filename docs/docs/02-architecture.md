@@ -155,7 +155,10 @@ When retention policies are configured, the daemon also runs a retention schedul
 evaluate working-root, orphan-root, and per-archive scopes directly without creating
 tasks/runs or calling HTTP, and enqueue durable `cleanup_intents`; the worker claims
 intents, verifies allowed-root containment and symlink safety, removes targets, and
-records `cleanup_attempts` results with stale-claim recovery on startup.
+records `cleanup_attempts` results with stale-claim recovery on startup. Before any
+non-dry-run sweep mutates state, a preflight verifies the configured retention audit log
+path is writable; failure aborts the sweep before DB purges, cleanup-intent creation, or
+filesystem cleanup.
 
 ## 2.5 Technology
 

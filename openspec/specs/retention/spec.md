@@ -1,4 +1,4 @@
-# Spec Delta
+# retention Specification
 
 ## Purpose
 
@@ -7,7 +7,7 @@ task/run control-plane records and working-root directories per station, and
 expire explicitly opted-in rolling-archive entries without corrupting durable
 metadata or performing filesystem deletion inline in policy code.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Retention policy activation
 Instance config MAY declare an optional `retention` block. With no policy
@@ -317,6 +317,35 @@ allowed roots and persist failed results for retry and audit.
 - **THEN** the assignment fails without deleting any path and the failure is
   recorded
 
+### Requirement: Retention infrastructure preflight
+Before any non-dry-run sweep mutation, the daemon MUST verify that configured
+retention audit-log infrastructure is writable (`storage.log_dir` and
+`retention.log`). Preflight failure MUST abort with an infrastructure error before
+DB, filesystem, cleanup-intent, or audit-log changes. Dry-run MUST skip writable
+preflight and stay side-effect free. Post-preflight log append failures MUST remain
+non-reversing and reported.
+
+#### Scenario: Preflight failure aborts before cleanup
+- **GIVEN** expired working-root tasks or archive entries and a configured
+  `storage.log_dir` whose `retention.log` cannot be created or opened for append
+- **WHEN** a non-dry-run sweep runs
+- **THEN** the sweep aborts with an infrastructure-preflight error and no tasks,
+  runs, roots, archive entries, cleanup intents, or log lines are changed
+
+#### Scenario: Dry-run skips writable log preflight
+- **GIVEN** expired retention candidates and a configured `storage.log_dir` that is
+  not writable
+- **WHEN** a dry-run sweep runs
+- **THEN** it returns the projected report without touching log infrastructure or
+  mutating DB/filesystem state
+
+#### Scenario: Post-preflight log failure does not reverse cleanup
+- **GIVEN** preflight succeeds and a cleanup deletion succeeds but `retention.log`
+  cannot be appended afterwards
+- **WHEN** retention completes
+- **THEN** the cleanup result remains recorded in durable cleanup state and the log
+  failure is reported without restoring deleted data
+
 ### Requirement: On-demand retention sweep
 The daemon MUST expose an operator-authorized maintenance operation that
 executes one immediate retention sweep with configured policies and optional
@@ -381,8 +410,8 @@ Without `log_dir`, retention MUST log to stdout only and MUST NOT create files.
 - **THEN** validation fails with a diagnostic naming the unsafe log directory
 
 #### Scenario: Log write failure does not reverse cleanup
-- **GIVEN** a cleanup deletion that succeeds but `retention.log` cannot be
-  appended
+- **GIVEN** preflight succeeded and a cleanup deletion succeeds but
+  `retention.log` cannot be appended afterwards
 - **WHEN** retention completes
 - **THEN** the cleanup result remains recorded in durable cleanup state and the
   log failure is reported without restoring deleted data

@@ -37,7 +37,9 @@ hard-wired to direct `os.RemoveAll` calls.
   a transport-neutral interface that can later be backed by an external worker.
 - Add optional centralized daemon log directory `storage.log_dir` and write an
   append-only `retention.log` audit trail for working-root/station and rolling
-  archive deletions, alongside structured daemon stdout summaries/errors.
+  archive deletions, alongside structured daemon stdout summaries/errors. Verify
+  log infrastructure is writable before any non-dry-run sweep mutation so a log
+  failure cannot surface only after data has been deleted.
 - Add an operator-only REST endpoint and CLI command for an immediate retention
   sweep: `POST /api/v1/maintenance/retention` and
   `veriproc retention run [--dry-run] [--station STATION_ID] [--force]`.

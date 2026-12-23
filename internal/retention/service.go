@@ -205,6 +205,9 @@ func (s *Service) RunNow(ctx context.Context, opts RunOptions) (*Report, error) 
 			}
 		}
 	}
+	if err := s.preflight(ctx, opts); err != nil {
+		return rep, err
+	}
 	now := s.clock().UTC()
 	if !opts.DryRun {
 		s.logger.Info().Bool("dry_run", false).Str("station_id", opts.StationID).Msg("retention: sweep started")

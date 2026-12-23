@@ -35,6 +35,10 @@ func (h *retentionHandler) run(w http.ResponseWriter, r *http.Request) {
 		StationID: req.StationID,
 	})
 	if err != nil {
+		if errors.Is(err, retention.ErrInfrastructure) {
+			apierr.Write(w, r, http.StatusServiceUnavailable, apierr.CodeDependencyUnavailable, err.Error())
+			return
+		}
 		apierr.Write(w, r, http.StatusInternalServerError, apierr.CodeInternal, err.Error())
 		return
 	}

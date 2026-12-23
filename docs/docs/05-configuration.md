@@ -459,7 +459,10 @@ Rules and validation:
   `keep_last`, or invalid override periods fail validation.
 - `storage.log_dir` must not be inside `working_root_base` or an opted-in archive
   root. Without `log_dir`, retention summaries go to daemon stdout only and no
-  `retention.log` file is created.
+  `retention.log` file is created. Before each non-dry-run sweep the daemon verifies
+  that `log_dir` and `retention.log` can be created/opened for append; if not, the
+  sweep aborts before any DB, filesystem, intent, or audit change. Dry-run does not
+  touch log infrastructure.
 - Filesystem deletion never happens inline in policy code: sweeps enqueue durable
   cleanup intents and a bounded cleanup worker removes paths within configured
   roots. Rolling retention removes only old top-level entries under the archive
