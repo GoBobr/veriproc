@@ -26,6 +26,19 @@ retention:
     enabled: true
     period: 14d
     basis: processing-time
+    # Per-station deviations keyed by station_id. Period precedence is central
+    # override > station.yaml retention.period > central period.
+    overrides:
+      # retDemo's station.yaml says 7d; this central override wins with 5d and
+      # protects the newest two eligible terminal tasks even when expired.
+      - station_id: retDemo
+        period: 5d
+        keep_last: 2
+      # retKeep opts out with station.yaml retention.enabled: false, so this
+      # central override must not re-enable cleanup for it.
+      - station_id: retKeep
+        period: 1d
+        keep_last: 1
 
 rolling_archives:
   # Opted-in archive: old top-level entries expire by mtime. Filename-glob

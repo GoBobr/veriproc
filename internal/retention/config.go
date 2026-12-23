@@ -62,10 +62,21 @@ func (s *Service) effectiveWorkingPeriod(stationID string) (time.Duration, bool,
 		return 0, false, nil
 	}
 	if s.stations != nil {
-		if ov, ok := s.stations.RetentionOverrides()[stationID]; ok {
-			if !ov.EnabledValue() {
-				return 0, false, nil
+		if ov, ok := s.stations.RetentionOverrides()[stationID]; ok && !ov.EnabledValue() {
+			return 0, false, nil
+		}
+	}
+	if s.cfg.Retention != nil && s.cfg.Retention.WorkingRoots != nil {
+		if ov, ok := s.cfg.Retention.WorkingRoots.OverrideForStation(stationID); ok && strings.TrimSpace(ov.Period) != "" {
+			d, err := duration.ParsePositive(ov.Period)
+			if err != nil {
+				return 0, false, fmt.Errorf("retention.working_roots.overrides station %s period %q invalid: %w", stationID, ov.Period, err)
 			}
+			return d, true, nil
+		}
+	}
+	if s.stations != nil {
+		if ov, ok := s.stations.RetentionOverrides()[stationID]; ok {
 			if strings.TrimSpace(ov.Period) != "" {
 				d, err := duration.ParsePositive(ov.Period)
 				if err != nil {
@@ -83,4 +94,18 @@ func (s *Service) effectiveWorkingPeriod(stationID string) (time.Duration, bool,
 		return 0, false, fmt.Errorf("retention.working_roots.period %q invalid: %w", s.cfg.Retention.WorkingRoots.Period, err)
 	}
 	return d, true, nil
+}
+
+func (s *Service) effectiveWorkingKeepLast(stationID string) (int, error) {
+	if s.cfg == nil || s.cfg.Retention == nil || s.cfg.Retention.WorkingRoots == nil {
+		return 0, nil
+	}
+	ov, ok := s.cfg.Retention.WorkingRoots.OverrideForStation(stationID)
+	if !ok || ov.KeepLast == nil {
+		return 0, nil
+	}
+	if *ov.KeepLast < 0 {
+		return 0, fmt.Errorf("retention.working_roots.overrides station %s keep_last must be a non-negative integer", stationID)
+	}
+	return *ov.KeepLast, nil
 }

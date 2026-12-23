@@ -412,6 +412,14 @@ retention:
     enabled: true                    # default true when block is present
     period: 28d                      # Go duration, ISO-8601 PT, or day suffix
     basis: processing-time           # only supported basis
+    overrides:                       # optional per-station deviations
+      - station_id: watch
+        period: 7d                   # overrides central/station period
+        keep_last: 5                 # newest N eligible terminal tasks
+      - station_id: camsp
+        period: 14d                  # period-only; keep_last defaults to 0
+      - station_id: s_ich
+        keep_last: 2                 # keep_last-only; period falls back below
 
 rolling_archives:
   adpp-ra:
@@ -443,9 +451,30 @@ Rules and validation:
 - `working_roots.enabled: false` keeps all working-root tasks/runs/directories.
   Station overrides may set `period` or `enabled: false` (see
   [Stations §6.2](06-stations.md#retention-overrides)).
+- `working_roots.overrides` is an optional list of `{station_id, period, keep_last}`
+  entries. `station_id` must be non-empty and unique; each entry must set at least
+  one of `period` or `keep_last`; `period` must be a positive duration and
+  `keep_last` a non-negative integer. Overrides require central
+  `retention.working_roots` to be enabled. Invalid, empty, duplicate, or disabled
+  scope entries fail validation and identify the override field.
+- Working-root effective period precedence is: central
+  `working_roots.overrides[station_id].period`, then station `retention.period`,
+  then central `retention.working_roots.period`. Station `retention.enabled: false`
+  still opts out of all working-root cleanup. Orphan-root sweeping uses the central
+  working-root period only.
+- Working-root `keep_last` is an optional non-negative integer (default `0`,
+  disabled) resolved per station from its override; it is only a per-station floor,
+  with no top-level `keep_last`. The newest `N` eligible terminal tasks by
+  processing-time creation (`created_at`, deterministic `task_id` tie-break) are
+  retained even when expired. Unexpired eligible terminal tasks consume floor slots;
+  active/non-terminal tasks remain skipped and do not consume slots. Protected tasks
+  keep their runs and working roots. Expired tasks retained only by the floor appear
+  in the report `skipped` list with reason `keep_last` and are not queued for cleanup.
 - Retention periods must be positive durations accepting Go syntax (`336h`),
   ISO-8601 `PT` syntax (`PT336H`), or day suffixes (`14d`, `28d`, `1d12h`). Invalid,
-  zero, or negative periods reject startup validation and identify the field.
+  zero, or negative periods reject startup validation and identify the field. Only
+  `basis: processing-time` is supported for working roots and `basis: mtime` for
+  rolling archives.
 - Each rolling archive opts in independently; there is no global rolling-archive
   default. `enabled: false` keeps that archive untouched. Only `basis: mtime` is
   supported in this version, and active policies on `mode: read_only` archives fail

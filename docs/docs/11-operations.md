@@ -167,10 +167,17 @@ Filename-glob `overrides` can deviate the period and `keep_last` floor per rule 
 long-cadence products (for example an annual `SRFMAP_AX`) always retain their newest
 entries; matched entries are shown in the report under `archive_kept`. Rolling cleanup
 removes filesystem bytes only — artifact and publication metadata rows stay intact. Working-root retention selects terminal tasks older than the effective
-station period, skips active tasks, purges selected tasks/runs non-cascading so
-unexpired descendants survive (nullable references are cleared), and sweeps only
-unreferenced old directories directly under `working_root_base`. Watcher state outside
-`working_root_base` is never touched.
+station period (central `working_roots.overrides[station_id].period`, then station
+`retention.period`, then central `working_roots.period`), skips active tasks, purges
+selected tasks/runs non-cascading so unexpired descendants survive (nullable references
+are cleared), and sweeps only unreferenced old directories directly under
+`working_root_base`. Station `retention.enabled: false` still opts the station out;
+orphan-root sweeping always uses the central working-root period. Optional per-station
+`working_roots.overrides[station_id].keep_last` retains the newest `N` eligible terminal
+tasks even when expired (unexpired eligible tasks count toward the floor; active tasks do
+not); protected expired tasks are listed under `skipped` with reason `keep_last` and are
+not queued or audit-logged as deletions. Station summaries in the report carry the
+resolved effective period. Watcher state outside `working_root_base` is never touched.
 
 Deletion uses durable cleanup intents/attempts processed by the daemon cleanup worker;
 inspect the report's `cleanup_intents` and the audit log. If `storage.log_dir` is set,

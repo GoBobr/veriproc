@@ -159,6 +159,83 @@ rolling_archives:
 	}
 }
 
+func intPtr(v int) *int { return &v }
+
+func TestRetentionConfig_WorkingRootOverrides(t *testing.T) {
+	cfg, err := loadYAML(t, `instance_id: test
+retention:
+  schedule: "0 0 3 * * *"
+  scheduler_enabled: false
+  working_roots:
+    period: 14d
+    overrides:
+      - station_id: watch
+        period: 2d
+        keep_last: 3
+      - station_id: camsp
+        period: 14d
+      - station_id: s_ich
+        keep_last: 2
+`)
+	if err != nil {
+		t.Fatalf("valid working-root overrides rejected: %v", err)
+	}
+	wr := cfg.Retention.WorkingRoots
+	if len(wr.Overrides) != 3 {
+		t.Fatalf("overrides = %+v", wr.Overrides)
+	}
+	watch, ok := wr.OverrideForStation("watch")
+	if !ok || watch.Period != "2d" || watch.KeepLast == nil || *watch.KeepLast != 3 {
+		t.Fatalf("watch override = %+v ok=%v", watch, ok)
+	}
+	camsp, ok := wr.OverrideForStation("camsp")
+	if !ok || camsp.Period != "14d" || camsp.KeepLast != nil {
+		t.Fatalf("camsp override = %+v ok=%v", camsp, ok)
+	}
+	if _, ok := wr.OverrideForStation("missing"); ok {
+		t.Fatal("missing override unexpectedly found")
+	}
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"empty station_id", "      - station_id: \"\"\n        keep_last: 1\n", "station_id"},
+		{"duplicate station_id", "      - station_id: watch\n        keep_last: 1\n      - station_id: watch\n        keep_last: 2\n", "station_id"},
+		{"invalid period", "      - station_id: watch\n        period: nope\n", "period"},
+		{"negative keep_last", "      - station_id: watch\n        keep_last: -1\n", "keep_last"},
+		{"empty override", "      - station_id: watch\n", "period or keep_last"},
+	}
+	for _, tc := range cases {
+		_, err := loadYAML(t, `instance_id: test
+retention:
+  schedule: "0 0 3 * * *"
+  scheduler_enabled: false
+  working_roots:
+    period: 14d
+    overrides:
+`+tc.body)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err = %v, want containing %q", tc.name, err, tc.want)
+		}
+	}
+
+	if _, err := loadYAML(t, `instance_id: test
+retention:
+  schedule: "0 0 3 * * *"
+  scheduler_enabled: false
+  working_roots:
+    enabled: false
+    period: 14d
+    overrides:
+      - station_id: watch
+        keep_last: 1
+`); err == nil || !strings.Contains(err.Error(), "requires central retention.working_roots enabled") {
+		t.Fatalf("disabled working_roots override err = %v", err)
+	}
+}
+
 func TestRetentionConfig_LogDirValidation(t *testing.T) {
 	base := t.TempDir()
 	if _, err := loadYAML(t, `instance_id: test

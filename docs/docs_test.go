@@ -227,6 +227,10 @@ func TestDocumentedRetentionConfigurationLoads(t *testing.T) {
 	if cfg.Retention == nil || cfg.Retention.WorkingRoots == nil || cfg.Retention.WorkingRoots.Period != "28d" {
 		t.Fatalf("documented retention config parsed unexpectedly: %+v", cfg.Retention)
 	}
+	watch, ok := cfg.Retention.WorkingRoots.OverrideForStation("watch")
+	if !ok || watch.Period != "7d" || watch.KeepLast == nil || *watch.KeepLast != 5 {
+		t.Fatalf("documented working-root override parsed unexpectedly: %+v ok=%v", watch, ok)
+	}
 	if cfg.RollingArchives["adpp-ra"].Retention.Period != "28d" {
 		t.Fatalf("documented rolling archive retention missing: %+v", cfg.RollingArchives["adpp-ra"])
 	}

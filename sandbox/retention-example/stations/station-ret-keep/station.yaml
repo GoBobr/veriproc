@@ -3,7 +3,8 @@ station_name: Retention opt-out station
 schema_version: veriproc.station/v1
 description: |
   Minimal station demonstrating retention.enabled: false: its tasks, runs and
-  working roots are never removed by working-root retention.
+  working roots are never removed even when a central working-roots override
+  names this station.
 
 joborder:
   format: none

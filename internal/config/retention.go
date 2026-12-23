@@ -25,9 +25,31 @@ type RetentionConfig struct {
 
 // WorkingRootsRetention configures central task/run/working-root retention.
 type WorkingRootsRetention struct {
-	Enabled *bool  `yaml:"enabled,omitempty"`
-	Period  string `yaml:"period,omitempty"`
-	Basis   string `yaml:"basis,omitempty"`
+	Enabled   *bool                          `yaml:"enabled,omitempty"`
+	Period    string                         `yaml:"period,omitempty"`
+	Basis     string                         `yaml:"basis,omitempty"`
+	Overrides []WorkingRootRetentionOverride `yaml:"overrides,omitempty"`
+}
+
+// WorkingRootRetentionOverride is one per-station working-root retention
+// deviation keyed by station_id.
+type WorkingRootRetentionOverride struct {
+	StationID string `yaml:"station_id"`
+	Period    string `yaml:"period,omitempty"`
+	KeepLast  *int   `yaml:"keep_last,omitempty"`
+}
+
+// OverrideForStation returns the working-root override matching stationID.
+func (w *WorkingRootsRetention) OverrideForStation(stationID string) (WorkingRootRetentionOverride, bool) {
+	if w == nil {
+		return WorkingRootRetentionOverride{}, false
+	}
+	for _, ov := range w.Overrides {
+		if strings.TrimSpace(ov.StationID) == stationID {
+			return ov, true
+		}
+	}
+	return WorkingRootRetentionOverride{}, false
 }
 
 // RollingArchiveRetention is the value of rolling_archives.<id>.retention.
@@ -154,6 +176,31 @@ func (c *Config) validateRetention() error {
 		wr := c.Retention.WorkingRoots
 		if wr.Basis != "" && strings.ToLower(strings.TrimSpace(wr.Basis)) != "processing-time" {
 			return fmt.Errorf("config: retention.working_roots.basis %q invalid; supported value is %q", wr.Basis, "processing-time")
+		}
+		seen := make(map[string]int, len(wr.Overrides))
+		for i, ov := range wr.Overrides {
+			stationID := strings.TrimSpace(ov.StationID)
+			if stationID == "" {
+				return fmt.Errorf("config: retention.working_roots.overrides[%d].station_id must not be empty", i)
+			}
+			if prev, ok := seen[stationID]; ok {
+				return fmt.Errorf("config: retention.working_roots.overrides[%d].station_id %q duplicates overrides[%d]", i, stationID, prev)
+			}
+			seen[stationID] = i
+			if strings.TrimSpace(ov.Period) == "" && ov.KeepLast == nil {
+				return fmt.Errorf("config: retention.working_roots.overrides[%d] must set period or keep_last", i)
+			}
+			if strings.TrimSpace(ov.Period) != "" {
+				if _, err := duration.ParsePositive(ov.Period); err != nil {
+					return fmt.Errorf("config: retention.working_roots.overrides[%d].period %q invalid: %w", i, ov.Period, err)
+				}
+			}
+			if ov.KeepLast != nil && *ov.KeepLast < 0 {
+				return fmt.Errorf("config: retention.working_roots.overrides[%d].keep_last must be a non-negative integer", i)
+			}
+		}
+		if len(wr.Overrides) > 0 && !wr.EnabledValue() {
+			return errors.New("config: retention.working_roots.overrides requires central retention.working_roots enabled")
 		}
 		if wr.EnabledValue() {
 			if strings.TrimSpace(wr.Period) == "" {

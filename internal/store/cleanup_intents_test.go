@@ -212,4 +212,61 @@ func TestPurgeTasksForRetention_AtomicIntentAndSkipActive(t *testing.T) {
 	}
 }
 
+func TestRetentionTaskSelection_KeepLast(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-24 * time.Hour)
+
+	seedRetentionTask(t, s, "watch", "old-a", "completed", now.Add(-120*time.Hour))
+	seedRetentionTask(t, s, "watch", "old-b", "completed", now.Add(-100*time.Hour))
+	seedRetentionTask(t, s, "watch", "old-c", "completed", now.Add(-80*time.Hour))
+	seedRetentionTask(t, s, "watch", "old-d", "completed", now.Add(-60*time.Hour))
+	seedRetentionRun(t, s, "watch", "old-d", "r-old-d", "/tmp/base/old-d", "complete")
+	seedRetentionTask(t, s, "watch", "active-old", "running", now.Add(-70*time.Hour))
+	seedRetentionRun(t, s, "watch", "active-old", "r-active-old", "/tmp/base/active-old", "running")
+	seedRetentionTask(t, s, "watch", "young", "completed", now.Add(-time.Hour))
+	seedRetentionRun(t, s, "watch", "young", "r-young", "/tmp/base/young", "complete")
+
+	sel, err := s.RetentionTaskSelection(ctx, "watch", cutoff, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sel.Terminal) != 3 {
+		t.Fatalf("terminal = %+v, want 3 oldest expired tasks", sel.Terminal)
+	}
+	for _, task := range sel.Terminal {
+		if task.TaskID != "old-a" && task.TaskID != "old-b" && task.TaskID != "old-c" {
+			t.Fatalf("unexpected terminal task %+v", task)
+		}
+	}
+	if len(sel.Skipped) != 1 || sel.Skipped[0].TaskID != "active-old" {
+		t.Fatalf("skipped = %+v, want active-old", sel.Skipped)
+	}
+	if len(sel.KeptByFloor) != 1 || sel.KeptByFloor[0].TaskID != "old-d" {
+		t.Fatalf("keptByFloor = %+v, want expired old-d", sel.KeptByFloor)
+	}
+	// Unexpired young task consumed the other floor slot and is not reported as
+	// an expired keep_last skip.
+	for _, task := range sel.KeptByFloor {
+		if task.TaskID == "young" {
+			t.Fatalf("unexpired task reported as floor skip: %+v", sel.KeptByFloor)
+		}
+	}
+
+	// Deterministic task_id DESC tie-break at the same created_at.
+	seedRetentionTask(t, s, "tie", "tie-a", "completed", now.Add(-48*time.Hour))
+	seedRetentionTask(t, s, "tie", "tie-b", "completed", now.Add(-48*time.Hour))
+	tie, err := s.RetentionTaskSelection(ctx, "tie", cutoff, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tie.Terminal) != 1 || tie.Terminal[0].TaskID != "tie-a" {
+		t.Fatalf("tie terminal = %+v, want tie-a", tie.Terminal)
+	}
+	if len(tie.KeptByFloor) != 1 || tie.KeptByFloor[0].TaskID != "tie-b" {
+		t.Fatalf("tie keptByFloor = %+v, want tie-b", tie.KeptByFloor)
+	}
+}
+
 func isConflict(err error) bool { return errors.Is(err, ErrConflict) }

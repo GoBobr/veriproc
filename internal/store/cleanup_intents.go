@@ -435,45 +435,105 @@ type TaskRetentionInfo struct {
 	Runs      []RunRetentionInfo
 }
 
+// RetentionTaskSelection is the result of station working-root retention
+// candidate selection.
+type RetentionTaskSelection struct {
+	Terminal    []TaskRetentionInfo
+	Skipped     []TaskRetentionInfo
+	KeptByFloor []TaskRetentionInfo
+}
+
 // RetentionTaskCandidates returns terminal tasks older than cutoff for station,
 // plus skipped older tasks that are active or have non-terminal runs.
 func (s *Store) RetentionTaskCandidates(ctx context.Context, stationID string, cutoff time.Time) (terminal []TaskRetentionInfo, skipped []TaskRetentionInfo, err error) {
+	sel, err := s.RetentionTaskSelection(ctx, stationID, cutoff, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sel.Terminal, sel.Skipped, nil
+}
+
+// RetentionTaskSelection returns expired terminal tasks, expired active tasks
+// skipped for activity, and expired eligible terminal tasks retained by the
+// station's newest-N keep_last floor. Active/non-terminal tasks do not consume
+// floor slots.
+func (s *Store) RetentionTaskSelection(ctx context.Context, stationID string, cutoff time.Time, keepLast int) (*RetentionTaskSelection, error) {
+	sel := &RetentionTaskSelection{}
+	protected := make(map[string]bool)
+	if keepLast > 0 {
+		rows, err := s.db.QueryContext(ctx, `
+			SELECT t.task_id, COALESCE(t.destination_station_id, ''), t.state, t.created_at
+			FROM tasks t
+			WHERE t.destination_station_id = ?
+			  AND t.state IN ('completed', 'failed', 'cancelled')
+			  AND NOT EXISTS (
+				SELECT 1 FROM runs r
+				WHERE r.task_id = t.task_id
+				  AND COALESCE(r.state, '') NOT IN ('complete', 'failed', 'cancelled')
+			  )
+			ORDER BY t.created_at DESC, t.task_id DESC
+			LIMIT ?`, stationID, keepLast)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var t TaskRetentionInfo
+			if err := rows.Scan(&t.TaskID, &t.StationID, &t.State, &t.CreatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			t.CreatedAt = t.CreatedAt.UTC()
+			protected[t.TaskID] = true
+			if !t.CreatedAt.After(cutoff.UTC()) {
+				sel.KeptByFloor = append(sel.KeptByFloor, t)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT task_id, COALESCE(destination_station_id, ''), state, created_at
 		FROM tasks
 		WHERE destination_station_id = ? AND created_at <= ?
 		ORDER BY created_at, task_id`, stationID, cutoff.UTC())
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var tasks []TaskRetentionInfo
 	for rows.Next() {
 		var t TaskRetentionInfo
 		if err := rows.Scan(&t.TaskID, &t.StationID, &t.State, &t.CreatedAt); err != nil {
 			rows.Close()
-			return nil, nil, err
+			return nil, err
 		}
 		t.CreatedAt = t.CreatedAt.UTC()
 		tasks = append(tasks, t)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return nil, nil, err
+		return nil, err
 	}
 	rows.Close()
 	for i := range tasks {
+		if protected[tasks[i].TaskID] {
+			continue
+		}
 		runs, rerr := loadRunsForRetention(ctx, s.db, tasks[i].TaskID)
 		if rerr != nil {
-			return nil, nil, rerr
+			return nil, rerr
 		}
 		tasks[i].Runs = runs
 		if isTaskRetentionEligible(tasks[i]) {
-			terminal = append(terminal, tasks[i])
+			sel.Terminal = append(sel.Terminal, tasks[i])
 		} else {
-			skipped = append(skipped, tasks[i])
+			sel.Skipped = append(sel.Skipped, tasks[i])
 		}
 	}
-	return terminal, skipped, nil
+	return sel, nil
 }
 
 func loadRunsForRetention(ctx context.Context, q querier, taskID string) ([]RunRetentionInfo, error) {

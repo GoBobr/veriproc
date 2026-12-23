@@ -296,21 +296,32 @@ func (s *Service) sweepStation(ctx context.Context, rep *Report, opts RunOptions
 	if !enabled {
 		return
 	}
+	keepLast, err := s.effectiveWorkingKeepLast(stationID)
+	if err != nil {
+		rep.addError(fmt.Errorf("station %s: %w", stationID, err))
+		rep.Stations = append(rep.Stations, StationReport{StationID: stationID, Period: period.String(), Errors: []string{err.Error()}})
+		return
+	}
 	cutoff := now.Add(-period)
-	terminal, skipped, err := s.store.RetentionTaskCandidates(ctx, stationID, cutoff)
+	sel, err := s.store.RetentionTaskSelection(ctx, stationID, cutoff, keepLast)
 	if err != nil {
 		rep.addError(fmt.Errorf("station %s select tasks: %w", stationID, err))
 		rep.Stations = append(rep.Stations, StationReport{StationID: stationID, Period: period.String(), Errors: []string{err.Error()}})
 		return
 	}
-	sr := StationReport{StationID: stationID, Period: period.String(), TasksSelected: len(terminal), Skipped: len(skipped)}
+	terminal, skipped, keptByFloor := sel.Terminal, sel.Skipped, sel.KeptByFloor
+	sr := StationReport{StationID: stationID, Period: period.String(), TasksSelected: len(terminal), Skipped: len(skipped) + len(keptByFloor)}
 	for _, t := range skipped {
 		reason := skipReason(t)
 		rep.addSkippedTask(stationID, t.TaskID, reason)
 		s.logger.Info().Str("scope", "working_root").Str("station_id", stationID).Str("task_id", t.TaskID).Str("reason", reason).Msg("retention: task skipped")
 	}
+	for _, t := range keptByFloor {
+		rep.addSkippedTask(stationID, t.TaskID, "keep_last")
+		s.logger.Info().Str("scope", "working_root").Str("station_id", stationID).Str("task_id", t.TaskID).Str("reason", "keep_last").Msg("retention: task skipped")
+	}
 	if len(terminal) == 0 {
-		if len(skipped) > 0 {
+		if len(skipped)+len(keptByFloor) > 0 {
 			rep.Stations = append(rep.Stations, sr)
 		}
 		return

@@ -208,3 +208,47 @@ func TestRetentionAPI_PreflightFailureReturnsUnavailable(t *testing.T) {
 		t.Fatalf("dry-run report = %#v", rep)
 	}
 }
+
+func retentionIntPtr(v int) *int { return &v }
+
+func TestRetentionAPI_WorkingRootOverridesPeriodAndKeepLast(t *testing.T) {
+	srv, st, _ := newRetentionAPIWithConfig(t, false, func(cfg *config.Config) {
+		cfg.Retention.WorkingRoots.Overrides = []config.WorkingRootRetentionOverride{
+			{StationID: "S", Period: "48h", KeepLast: retentionIntPtr(1)},
+		}
+	})
+	resp, err := http.Post(srv.URL+"/api/v1/maintenance/retention", "application/json", strings.NewReader(`{"dry_run":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	rep := decodeReport(t, resp.Body)
+	if rep["tasks_removed"].(float64) != 0 {
+		t.Fatalf("keep_last protected task was selected: %#v", rep)
+	}
+	skipped, _ := rep["skipped"].([]any)
+	if len(skipped) != 1 {
+		t.Fatalf("skipped = %#v", rep["skipped"])
+	}
+	item, _ := skipped[0].(map[string]any)
+	if item["station_id"] != "S" || item["task_id"] != "t-old" || item["reason"] != "keep_last" {
+		t.Fatalf("skipped item = %#v", item)
+	}
+	stations, _ := rep["stations"].([]any)
+	if len(stations) != 1 {
+		t.Fatalf("stations = %#v", rep["stations"])
+	}
+	sr, _ := stations[0].(map[string]any)
+	if sr["period"] != "48h0m0s" || sr["skipped"].(float64) != 1 {
+		t.Fatalf("station summary = %#v", sr)
+	}
+	if _, err := st.Tasks().Get(context.Background(), "t-old"); err != nil {
+		t.Fatalf("dry-run mutated task: %v", err)
+	}
+	if list, err := st.CleanupIntents().List(context.Background()); err != nil || len(list) != 0 {
+		t.Fatalf("dry-run created intents: list=%+v err=%v", list, err)
+	}
+}

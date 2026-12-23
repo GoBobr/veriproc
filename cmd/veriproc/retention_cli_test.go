@@ -149,3 +149,40 @@ func TestCLI_RetentionPreflightFailureUnavailable(t *testing.T) {
 		t.Fatalf("stderr = %s", errs)
 	}
 }
+
+func TestCLI_RetentionRendersKeepLastSkipped(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/maintenance/retention", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{
+			"dry_run": true, "tasks_removed": 0, "runs_removed": 0,
+			"skipped": []map[string]any{{"station_id": "watch", "task_id": "t-keep", "reason": "keep_last"}},
+			"stations": []map[string]any{{
+				"station_id": "watch", "period": "48h0m0s",
+				"tasks_selected": 0, "tasks_removed": 0, "runs_removed": 0,
+				"working_roots": 0, "skipped": 1,
+			}},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	code, out, errs := runCLITable(t, srv.URL, "retention", "run", "--dry-run")
+	if code != ExitOK {
+		t.Fatalf("table exit = %d stderr=%s", code, errs)
+	}
+	for _, want := range []string{"skipped", "watch", "t-keep", "keep_last"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("table output missing %q:\n%s", want, out)
+		}
+	}
+
+	code, out, errs = runCLI(t, srv.URL, "retention", "run", "--dry-run")
+	if code != ExitOK {
+		t.Fatalf("json exit = %d stderr=%s", code, errs)
+	}
+	for _, want := range []string{`"period": "48h0m0s"`, `"reason": "keep_last"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("json output missing %q:\n%s", want, out)
+		}
+	}
+}

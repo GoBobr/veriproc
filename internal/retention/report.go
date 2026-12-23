@@ -51,7 +51,8 @@ type ArchiveKeptReport struct {
 	Reason    string    `json:"reason"`
 }
 
-// SkippedItem records an expired item skipped because it is not eligible.
+// SkippedItem records an expired item skipped because it is not eligible or
+// retained by a keep_last floor.
 type SkippedItem struct {
 	StationID string `json:"station_id,omitempty"`
 	TaskID    string `json:"task_id,omitempty"`

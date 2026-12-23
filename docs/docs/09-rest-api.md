@@ -283,8 +283,10 @@ Unknown fields are rejected with `invalid_request`. When API auth is enabled the
 endpoint requires an `operator` credential (mutating method). The response is the
 structured sweep report: `dry_run`, `tasks_removed`, `runs_removed`,
 `working_roots`, `orphan_roots`, `archive_entries`, `stations`, `skipped`,
-`cleanup_intents`, and `errors`. The endpoint remains available when
-`retention.scheduler_enabled: false`. If non-dry-run infrastructure preflight fails
+`cleanup_intents`, and `errors`. Station summaries include the resolved effective
+working-root `period` and skipped count; `skipped` items include activity reasons and
+`keep_last` for expired tasks retained by a working-root floor. The endpoint remains
+available when `retention.scheduler_enabled: false`. If non-dry-run infrastructure preflight fails
 (for example `storage.log_dir` or `retention.log` is not writable), the endpoint
 returns `503` with code `dependency_unavailable` before any destructive change;
 `dry_run` skips the writable log preflight.

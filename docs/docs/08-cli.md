@@ -307,7 +307,10 @@ for confirmation unless `--force` is set. The real sweep returns the structured 
 in the selected global output mode (`table`, `json`, or `yaml`). API validation errors
 map to exit code 3 as usual; infrastructure preflight failures (HTTP 503
 `dependency_unavailable`) map to exit code 7 and perform no destructive cleanup.
-Retention remains available with `retention.scheduler_enabled: false`.
+Station summaries in JSON/YAML output report each station's resolved effective period,
+and tasks retained by a working-root `keep_last` floor are shown in the skipped output
+with reason `keep_last`. Retention remains available with
+`retention.scheduler_enabled: false`.
 
 ```bash
 veriproc retention run --dry-run

@@ -40,10 +40,14 @@ type testEnv struct {
 }
 
 func newEnv(t *testing.T, cfg *config.Config, stationsSrc *fakeStations, now time.Time) *testEnv {
-	return newEnvWithScanner(t, cfg, stationsSrc, now, nil)
+	return newEnvWithScannerAndLogger(t, cfg, stationsSrc, now, nil, zerolog.Nop())
 }
 
 func newEnvWithScanner(t *testing.T, cfg *config.Config, stationsSrc *fakeStations, now time.Time, scanner retention.Scanner) *testEnv {
+	return newEnvWithScannerAndLogger(t, cfg, stationsSrc, now, scanner, zerolog.Nop())
+}
+
+func newEnvWithScannerAndLogger(t *testing.T, cfg *config.Config, stationsSrc *fakeStations, now time.Time, scanner retention.Scanner, logger zerolog.Logger) *testEnv {
 	t.Helper()
 	st, err := store.Open("sqlite://" + filepath.Join(t.TempDir(), "ret.db"))
 	if err != nil {
@@ -58,7 +62,7 @@ func newEnvWithScanner(t *testing.T, cfg *config.Config, stationsSrc *fakeStatio
 		Config:   cfg,
 		Stations: stationsSrc,
 		Scanner:  scanner,
-		Logger:   zerolog.Nop(),
+		Logger:   logger,
 		Clock:    func() time.Time { return now },
 	})
 	return &testEnv{t: t, st: st, cfg: cfg, now: now, base: cfg.Storage.WorkingRootBase, logDir: cfg.Storage.LogDir, svc: svc}
@@ -674,6 +678,266 @@ func TestRetention_AbsentPolicyAndNoEnabledScopeNoop(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(logDir, "retention.log")); !os.IsNotExist(err) {
 		t.Fatalf("disabled scope created retention.log: %v", err)
+	}
+}
+
+func TestRetention_WorkingRootPeriodOverridesAndOptOut(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	base := filepath.Join(t.TempDir(), "working")
+	logDir := filepath.Join(t.TempDir(), "logs")
+	cfg := &config.Config{
+		Storage: config.PathsConfig{WorkingRootBase: base, LogDir: logDir},
+		Retention: &config.RetentionConfig{
+			Schedule: "0 0 3 * * *",
+			WorkingRoots: &config.WorkingRootsRetention{
+				Period: "10d",
+				Overrides: []config.WorkingRootRetentionOverride{
+					{StationID: "watch", Period: "2d"},
+				},
+			},
+		},
+	}
+	src := &fakeStations{
+		ids: []string{"camsp", "keep", "plain", "watch"},
+		overrides: map[string]stations.StationRetention{
+			"watch": {Period: "5d"},
+			"camsp": {Period: "5d"},
+			"keep":  {Enabled: boolPtr(false)},
+		},
+	}
+	// camsp has a station period (5d) but a keep_last-only central override,
+	// so period falls back to the station period. keep is opted out locally but
+	// has a central override that must not re-enable it.
+	cfg.Retention.WorkingRoots.Overrides = append(cfg.Retention.WorkingRoots.Overrides,
+		config.WorkingRootRetentionOverride{StationID: "camsp", KeepLast: intPtr(1)},
+		config.WorkingRootRetentionOverride{StationID: "keep", Period: "1d", KeepLast: intPtr(1)},
+	)
+	e := newEnv(t, cfg, src, now)
+	for _, seed := range []struct {
+		station, task string
+		age           time.Duration
+	}{
+		{"watch", "watch-expired", 72 * time.Hour},
+		{"watch", "watch-young", 24 * time.Hour},
+		{"camsp", "camsp-expired", 6 * 24 * time.Hour},
+		{"camsp", "camsp-young", 4 * 24 * time.Hour},
+		{"plain", "plain-expired", 11 * 24 * time.Hour},
+		{"plain", "plain-young", 5 * 24 * time.Hour},
+		{"keep", "keep-old", 30 * 24 * time.Hour},
+	} {
+		e.seedTask(seed.station, seed.task, "completed", now.Add(-seed.age), "r-"+seed.task, filepath.Join(base, "r-"+seed.task), "complete", "")
+	}
+	oldOrphan := filepath.Join(base, "orphan-old")
+	youngOrphan := filepath.Join(base, "orphan-young")
+	for _, d := range []string{oldOrphan, youngOrphan} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTimes(t, oldOrphan, now.Add(-11*24*time.Hour))
+	oldTimes(t, youngOrphan, now.Add(-5*24*time.Hour))
+
+	ctx := context.Background()
+	dry, err := e.svc.RunNow(ctx, retention.RunOptions{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	periods := map[string]string{}
+	for _, sr := range dry.Stations {
+		periods[sr.StationID] = sr.Period
+	}
+	for station, want := range map[string]string{
+		"watch": "48h0m0s",
+		"camsp": "120h0m0s",
+		"plain": "240h0m0s",
+	} {
+		if periods[station] != want {
+			t.Fatalf("station %s period = %q, want %q (all=%v)", station, periods[station], want, periods)
+		}
+	}
+	if dry.TasksRemoved != 3 || dry.RunsRemoved != 3 {
+		t.Fatalf("dry report = %+v, want watch/camsp/plain expired tasks only", dry)
+	}
+	if len(dry.OrphanRoots) != 1 || dry.OrphanRoots[0] != oldOrphan {
+		t.Fatalf("orphan roots = %v, want only central-period-expired %s", dry.OrphanRoots, oldOrphan)
+	}
+	if len(e.intents()) != 0 {
+		t.Fatalf("dry-run created intents: %+v", e.intents())
+	}
+
+	rep, err := e.svc.RunNow(ctx, retention.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.TasksRemoved != 3 || rep.RunsRemoved != 3 {
+		t.Fatalf("report = %+v", rep)
+	}
+	for _, id := range []string{"watch-expired", "camsp-expired", "plain-expired"} {
+		if _, err := e.st.Tasks().Get(ctx, id); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("task %s not removed: %v", id, err)
+		}
+	}
+	for _, id := range []string{"watch-young", "camsp-young", "plain-young", "keep-old"} {
+		if _, err := e.st.Tasks().Get(ctx, id); err != nil {
+			t.Fatalf("task %s unexpectedly removed: %v", id, err)
+		}
+	}
+	if len(e.intents()) != 4 {
+		t.Fatalf("intents = %+v, want 3 working roots + 1 orphan", e.intents())
+	}
+	if n := e.drainCleanup(); n != 4 {
+		t.Fatalf("cleanup processed = %d, want 4", n)
+	}
+	if _, err := os.Stat(oldOrphan); !os.IsNotExist(err) {
+		t.Fatalf("old orphan not removed: %v", err)
+	}
+	if _, err := os.Stat(youngOrphan); err != nil {
+		t.Fatalf("young orphan removed despite central 10d period: %v", err)
+	}
+}
+
+func TestRetention_WorkingRootKeepLastFloorAndReporting(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	base := filepath.Join(t.TempDir(), "working")
+	logDir := filepath.Join(t.TempDir(), "logs")
+	cfg := &config.Config{
+		Storage: config.PathsConfig{WorkingRootBase: base, LogDir: logDir},
+		Retention: &config.RetentionConfig{
+			Schedule: "0 0 3 * * *",
+			WorkingRoots: &config.WorkingRootsRetention{
+				Period: "24h",
+				Overrides: []config.WorkingRootRetentionOverride{
+					{StationID: "watch", Period: "24h", KeepLast: intPtr(2)},
+					{StationID: "busy", KeepLast: intPtr(2)},
+					{StationID: "camsp", KeepLast: intPtr(1)},
+					{StationID: "zero", KeepLast: intPtr(0)},
+				},
+			},
+		},
+	}
+	src := &fakeStations{ids: []string{"busy", "camsp", "watch", "zero"}}
+	var logBuf strings.Builder
+	logger := zerolog.New(&logBuf)
+	e := newEnvWithScannerAndLogger(t, cfg, src, now, nil, logger)
+
+	// watch: 4 expired eligible tasks + a newer active task. keep_last=2 protects
+	// the two newest eligible expired tasks; active task is skipped and does not
+	// consume a floor slot.
+	for i, age := range []time.Duration{5 * 24 * time.Hour, 10 * 24 * time.Hour, 20 * 24 * time.Hour, 30 * 24 * time.Hour} {
+		id := []string{"watch-keep-1", "watch-keep-2", "watch-drop-1", "watch-drop-2"}[i]
+		e.seedTask("watch", id, "completed", now.Add(-age), "r-"+id, filepath.Join(base, id), "complete", "")
+	}
+	e.seedTask("watch", "watch-active", "running", now.Add(-3*24*time.Hour), "r-watch-active", filepath.Join(base, "watch-active"), "running", "")
+
+	// busy: two unexpired eligible tasks consume both floor slots, leaving two
+	// expired tasks removable.
+	e.seedTask("busy", "busy-young-1", "completed", now.Add(-1*time.Hour), "r-busy-young-1", filepath.Join(base, "busy-young-1"), "complete", "")
+	e.seedTask("busy", "busy-young-2", "completed", now.Add(-2*time.Hour), "r-busy-young-2", filepath.Join(base, "busy-young-2"), "complete", "")
+	e.seedTask("busy", "busy-old-1", "completed", now.Add(-48*time.Hour), "r-busy-old-1", filepath.Join(base, "busy-old-1"), "complete", "")
+	e.seedTask("busy", "busy-old-2", "completed", now.Add(-72*time.Hour), "r-busy-old-2", filepath.Join(base, "busy-old-2"), "complete", "")
+
+	// camsp: one floor slot protects its newest expired task; zero explicitly
+	// disables the floor despite central overrides being present.
+	e.seedTask("camsp", "camsp-keep", "completed", now.Add(-48*time.Hour), "r-camsp-keep", filepath.Join(base, "camsp-keep"), "complete", "")
+	e.seedTask("camsp", "camsp-drop", "completed", now.Add(-72*time.Hour), "r-camsp-drop", filepath.Join(base, "camsp-drop"), "complete", "")
+	e.seedTask("zero", "zero-drop", "completed", now.Add(-72*time.Hour), "r-zero-drop", filepath.Join(base, "zero-drop"), "complete", "")
+
+	ctx := context.Background()
+	dry, err := e.svc.RunNow(ctx, retention.RunOptions{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dry.TasksRemoved != 6 || dry.RunsRemoved != 6 {
+		t.Fatalf("dry report = %+v, want 6 tasks removed", dry)
+	}
+	expectedRemoved := []string{"watch-drop-1", "watch-drop-2", "busy-old-1", "busy-old-2", "camsp-drop", "zero-drop"}
+	expectedSkipped := map[string]string{
+		"watch-keep-1": "keep_last",
+		"watch-keep-2": "keep_last",
+		"camsp-keep":   "keep_last",
+		"watch-active": "active_task",
+	}
+	if len(dry.Skipped) != len(expectedSkipped) {
+		t.Fatalf("dry skipped = %+v, want %d entries", dry.Skipped, len(expectedSkipped))
+	}
+	for _, item := range dry.Skipped {
+		if expectedSkipped[item.TaskID] != item.Reason {
+			t.Fatalf("dry skipped item = %+v, want reason %q", item, expectedSkipped[item.TaskID])
+		}
+	}
+	// Station summary skipped counts include floor skips.
+	stationSkipped := map[string]int{}
+	for _, sr := range dry.Stations {
+		stationSkipped[sr.StationID] = sr.Skipped
+	}
+	if stationSkipped["watch"] != 3 || stationSkipped["camsp"] != 1 || stationSkipped["busy"] != 0 || stationSkipped["zero"] != 0 {
+		t.Fatalf("station skipped counts = %v", stationSkipped)
+	}
+
+	// Station filter applies the same floor only to the requested station.
+	filtered, err := e.svc.RunNow(ctx, retention.RunOptions{DryRun: true, StationID: "watch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filtered.TasksRemoved != 2 || len(filtered.Skipped) != 3 {
+		t.Fatalf("filtered dry report = %+v", filtered)
+	}
+	if len(e.intents()) != 0 {
+		t.Fatalf("dry-run created intents: %+v", e.intents())
+	}
+
+	rep, err := e.svc.RunNow(ctx, retention.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.TasksRemoved != 6 || rep.RunsRemoved != 6 {
+		t.Fatalf("report = %+v", rep)
+	}
+	if len(rep.Skipped) != len(dry.Skipped) {
+		t.Fatalf("real skipped = %+v, want same as dry %+v", rep.Skipped, dry.Skipped)
+	}
+	for _, id := range expectedRemoved {
+		if _, err := e.st.Tasks().Get(ctx, id); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("task %s not removed: %v", id, err)
+		}
+	}
+	for id := range expectedSkipped {
+		if _, err := e.st.Tasks().Get(ctx, id); err != nil {
+			t.Fatalf("skipped task %s removed: %v", id, err)
+		}
+	}
+	if len(e.intents()) != 6 {
+		t.Fatalf("intents = %+v, want 6", e.intents())
+	}
+	intentTargets := map[string]bool{}
+	for _, intent := range e.intents() {
+		intentTargets[intent.TaskID] = true
+	}
+	for _, id := range []string{"watch-keep-1", "watch-keep-2", "camsp-keep"} {
+		if intentTargets[id] {
+			t.Fatalf("protected task %s has cleanup intent", id)
+		}
+	}
+	logData, err := os.ReadFile(filepath.Join(logDir, "retention.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(logData)
+	for _, id := range []string{"watch-keep-1", "watch-keep-2", "camsp-keep"} {
+		if strings.Contains(logText, id) {
+			t.Fatalf("retention.log contains protected task %s:\n%s", id, logText)
+		}
+	}
+	if !strings.Contains(logBuf.String(), `"reason":"keep_last"`) {
+		t.Fatalf("stdout log missing keep_last skip reason: %s", logBuf.String())
+	}
+	if n := e.drainCleanup(); n != 6 {
+		t.Fatalf("cleanup processed = %d, want 6", n)
+	}
+	for _, id := range []string{"watch-keep-1", "watch-keep-2", "camsp-keep"} {
+		if _, err := os.Stat(filepath.Join(base, id)); err != nil {
+			t.Fatalf("protected root %s removed: %v", id, err)
+		}
 	}
 }
 
