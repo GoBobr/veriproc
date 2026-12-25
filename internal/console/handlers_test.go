@@ -161,12 +161,17 @@ func (f *fakeUpstream) ListTasks(_ context.Context, query url.Values) ([]map[str
 	if f.taskListErr != nil {
 		return nil, f.taskListErr
 	}
-	stationID := query.Get("station_id")
+	stationIDs := map[string]bool{}
+	for _, id := range query["station_id"] {
+		if id != "" {
+			stationIDs[id] = true
+		}
+	}
 	state := query.Get("state")
 	out := make([]map[string]any, 0, len(f.taskList))
 	for _, task := range f.taskList {
-		if stationID != "" {
-			if sid, _ := task["station_id"].(string); sid != "" && sid != stationID {
+		if len(stationIDs) > 0 {
+			if sid, _ := task["station_id"].(string); sid != "" && !stationIDs[sid] {
 				continue
 			}
 		}
@@ -189,9 +194,16 @@ func (f *fakeUpstream) ListRuns(_ context.Context, query url.Values) (RunsListRe
 	f.mu.Unlock()
 
 	stationID := query.Get("station_id")
+	stationIDs := map[string]bool{}
+	for _, id := range query["station_id"] {
+		if id != "" {
+			stationIDs[id] = true
+		}
+	}
 	var items []map[string]any
 	for _, r := range f.runs {
-		if sid, _ := r["station_id"].(string); sid == stationID || stationID == "" {
+		sid, _ := r["station_id"].(string)
+		if len(stationIDs) == 0 || stationIDs[sid] {
 			items = append(items, r)
 		}
 	}
@@ -1185,4 +1197,199 @@ func (f *fakeFailingUpstream) DeleteRun(_ context.Context, _ string, _ bool) (ma
 }
 func (f *fakeFailingUpstream) DeleteTask(_ context.Context, _ string, _ bool) (map[string]any, error) {
 	return nil, f.err
+}
+
+func TestRouter_ListStations(t *testing.T) {
+	fake := &fakeUpstream{
+		stations: []StationListItem{
+			{StationID: "StationA", StationName: "Station A", Paused: true},
+			{StationID: "StationB"},
+		},
+	}
+	gw, _ := newTestGateway(t, fake)
+	rt := gw.Router(nil)
+
+	rr := httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/stations", "viewertok", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("listStations = %d body=%s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		Items []StationListItem `json:"items"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Items) != 2 || resp.Items[0].StationID != "StationA" || !resp.Items[0].Paused || resp.Items[1].StationID != "StationB" {
+		t.Fatalf("stations = %+v, want configured stations with paused state", resp.Items)
+	}
+
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/stations", "", nil))
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated stations = %d, want 401", rr.Code)
+	}
+
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/nope/stations", "viewertok", nil))
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("unknown instance stations = %d, want 404", rr.Code)
+	}
+}
+
+func TestRouter_ListInstanceRuns_MultiStation(t *testing.T) {
+	fake := &fakeUpstream{
+		summary: StationsSummary{Items: []StationSummary{{StationID: "StationA", Paused: true}}},
+		runs: map[string]map[string]any{
+			"run-1": {"run_id": "run-1", "task_id": "TASK-A", "station_id": "StationA"},
+			"run-2": {"run_id": "run-2", "task_id": "TASK-B", "station_id": "StationB"},
+			"run-3": {"run_id": "run-3", "task_id": "TASK-C", "station_id": "StationC"},
+		},
+		taskList: []map[string]any{
+			{"task_id": "HELD-A", "station_id": "StationA", "state": "accepted", "latest_retry_index": nil},
+			{"task_id": "HELD-B", "station_id": "StationB", "state": "accepted", "latest_retry_index": nil},
+			{"task_id": "FAILED-C", "station_id": "StationC", "state": "failed", "latest_retry_index": nil, "failure_summary": "missing input"},
+			{"task_id": "HAS-RUN-A", "station_id": "StationA", "state": "accepted", "latest_retry_index": float64(0)},
+		},
+		runsNextCursor: "next-multi",
+	}
+	gw, _ := newTestGateway(t, fake)
+	rt := gw.Router(nil)
+
+	rr := httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/runs?station_id=StationA&station_id=StationC&sort=created_at&order=ASC&limit=10&cursor=page-2", "viewertok", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("listInstanceRuns = %d body=%s", rr.Code, rr.Body.String())
+	}
+	var resp RunsListResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Items) != 2 {
+		t.Fatalf("multi runs = %+v, want StationA and StationC items", resp.Items)
+	}
+	for _, item := range resp.Items {
+		if sid, _ := item["station_id"].(string); sid == "StationB" {
+			t.Errorf("StationB run leaked into multi-station response: %v", item)
+		}
+	}
+	if resp.NextCursor != "next-multi" {
+		t.Errorf("next_cursor = %q, want passthrough", resp.NextCursor)
+	}
+	if resp.Paused != nil {
+		t.Errorf("paused = %v, want omitted for multi-station response", *resp.Paused)
+	}
+	if len(resp.TaskOnly) != 2 {
+		t.Fatalf("task_only = %+v, want accepted StationA and failed StationC", resp.TaskOnly)
+	}
+	byTask := map[string]TaskOnlyActivity{}
+	for _, item := range resp.TaskOnly {
+		byTask[item.TaskID] = item
+	}
+	if got := byTask["HELD-A"]; got.StationID != "StationA" || got.State != "accepted" {
+		t.Errorf("HELD-A task-only = %+v", got)
+	}
+	if got := byTask["FAILED-C"]; got.StationID != "StationC" || got.State != "failed" || got.FailureSummary != "missing input" {
+		t.Errorf("FAILED-C task-only = %+v", got)
+	}
+	if _, leaked := byTask["HELD-B"]; leaked {
+		t.Errorf("StationB task-only leaked: %+v", byTask)
+	}
+	if len(fake.runQueries) != 1 {
+		t.Fatalf("run queries = %d, want one", len(fake.runQueries))
+	}
+	q := fake.runQueries[0]
+	if got := q["station_id"]; len(got) != 2 || got[0] != "StationA" || got[1] != "StationC" {
+		t.Errorf("upstream station_id = %v, want [StationA StationC]", got)
+	}
+	for key, want := range map[string]string{"sort": "created_at", "order": "ASC", "limit": "10", "cursor": "page-2"} {
+		if got := q.Get(key); got != want {
+			t.Errorf("upstream run query %s = %q, want %q", key, got, want)
+		}
+	}
+	if len(fake.taskQueries) != 2 {
+		t.Fatalf("task queries = %d, want accepted and failed lookups", len(fake.taskQueries))
+	}
+	for _, tq := range fake.taskQueries {
+		if got := tq["station_id"]; len(got) != 2 || got[0] != "StationA" || got[1] != "StationC" {
+			t.Errorf("upstream task station_id = %v, want [StationA StationC]", got)
+		}
+		if tq.Get("limit") != "200" {
+			t.Errorf("upstream task limit = %q, want 200", tq.Get("limit"))
+		}
+	}
+
+	// Single-station instance query returns paused and only that station's task-only activity.
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/runs?station_id=StationA", "viewertok", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("single listInstanceRuns = %d body=%s", rr.Code, rr.Body.String())
+	}
+	resp = RunsListResponse{}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Paused == nil || !*resp.Paused {
+		t.Fatalf("single paused = %v, want true", resp.Paused)
+	}
+	if len(resp.Items) != 1 || resp.Items[0]["station_id"] != "StationA" {
+		t.Fatalf("single runs = %+v, want only StationA", resp.Items)
+	}
+	if len(resp.TaskOnly) != 1 || resp.TaskOnly[0].TaskID != "HELD-A" {
+		t.Fatalf("single task_only = %+v, want only HELD-A", resp.TaskOnly)
+	}
+
+	// Legacy path-scoped endpoint keeps single-station compatibility.
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/stations/StationA/runs?limit=10", "viewertok", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("legacy listStationRuns = %d body=%s", rr.Code, rr.Body.String())
+	}
+	resp = RunsListResponse{}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Items) != 1 || resp.Items[0]["station_id"] != "StationA" || resp.Paused == nil || !*resp.Paused {
+		t.Fatalf("legacy response = %+v, want StationA run with paused", resp)
+	}
+}
+
+func TestRouter_ListInstanceRuns_ValidationAndErrors(t *testing.T) {
+	gw, _ := newTestGateway(t, &fakeUpstream{})
+	rt := gw.Router(nil)
+
+	rr := httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/runs", "viewertok", nil))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("missing station_id = %d body=%s, want 400", rr.Code, rr.Body.String())
+	}
+	var errResp struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &errResp); err != nil {
+		t.Fatal(err)
+	}
+	if errResp.Error.Code != "invalid_request" {
+		t.Errorf("error code = %q, want invalid_request", errResp.Error.Code)
+	}
+
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/runs?station_id=", "viewertok", nil))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("empty station_id = %d, want 400", rr.Code)
+	}
+
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/nope/runs?station_id=StationA", "viewertok", nil))
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("unknown instance runs = %d, want 404", rr.Code)
+	}
+
+	rr = httptest.NewRecorder()
+	rt.ServeHTTP(rr, authedRequest("GET", "/api/console/instances/vp1/runs?station_id=StationA", "", nil))
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated runs = %d, want 401", rr.Code)
+	}
 }

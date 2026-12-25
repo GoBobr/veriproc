@@ -639,3 +639,92 @@ func TestTaskRepo_PausedTasksDoNotStarveAdmissionBatch(t *testing.T) {
 		t.Fatalf("admission candidates = %d, want only t-eligible", len(page.Items))
 	}
 }
+
+func TestRuns_ListMultiStationFilter(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	revA := mkStation(t, s, "MULTI-A")
+	revB := mkStation(t, s, "MULTI-B")
+	revC := mkStation(t, s, "MULTI-C")
+	for _, entry := range []struct {
+		runID, taskID, stationID, revID string
+	}{
+		{"run-a", "task-a", "MULTI-A", revA},
+		{"run-b", "task-b", "MULTI-B", revB},
+		{"run-c", "task-c", "MULTI-C", revC},
+	} {
+		tk := mkTask(entry.taskID)
+		tk.DestinationStationID = entry.stationID
+		if err := s.Tasks().Insert(ctx, tk); err != nil {
+			t.Fatalf("insert %s: %v", entry.taskID, err)
+		}
+		rec := &RunRecord{
+			RunID: entry.runID, TaskID: entry.taskID, StationRevisionID: entry.revID,
+			RetryIndex: 0, WorkingRoot: "/wr/" + entry.runID, State: "pending", Canonicality: "pending",
+		}
+		if err := s.Runs().Insert(ctx, rec); err != nil {
+			t.Fatalf("insert %s: %v", entry.runID, err)
+		}
+	}
+
+	page, err := s.Runs().List(ctx, RunListFilter{
+		StationIDs: []string{"MULTI-A", "MULTI-C"},
+		Limit:      50,
+		SortBy:     "run_id",
+		SortDir:    "ASC",
+	})
+	if err != nil {
+		t.Fatalf("multi-station list: %v", err)
+	}
+	if len(page.Items) != 2 || page.Items[0].RunID != "run-a" || page.Items[1].RunID != "run-c" {
+		t.Fatalf("multi-station runs = %v, want run-a and run-c", page.Items)
+	}
+
+	single, err := s.Runs().List(ctx, RunListFilter{StationID: "MULTI-B", Limit: 50})
+	if err != nil {
+		t.Fatalf("single-station list: %v", err)
+	}
+	if len(single.Items) != 1 || single.Items[0].RunID != "run-b" {
+		t.Fatalf("single-station runs = %v, want run-b", single.Items)
+	}
+}
+
+func TestTasks_ListMultiStationFilter(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	for _, entry := range []struct{ taskID, stationID string }{
+		{"task-a", "MULTI-A"},
+		{"task-b", "MULTI-B"},
+		{"task-c", "MULTI-C"},
+	} {
+		tk := mkTask(entry.taskID)
+		tk.DestinationStationID = entry.stationID
+		if err := s.Tasks().Insert(ctx, tk); err != nil {
+			t.Fatalf("insert %s: %v", entry.taskID, err)
+		}
+	}
+
+	page, err := s.Tasks().List(ctx, ListFilter{
+		DestinationStationIDs: []string{"MULTI-A", "MULTI-C"},
+		State:                 "accepted",
+		Limit:                 50,
+	})
+	if err != nil {
+		t.Fatalf("multi-station task list: %v", err)
+	}
+	got := make(map[string]bool, len(page.Items))
+	for _, task := range page.Items {
+		got[task.TaskID] = true
+	}
+	if len(page.Items) != 2 || !got["task-a"] || !got["task-c"] {
+		t.Fatalf("multi-station tasks = %v, want task-a and task-c", got)
+	}
+
+	single, err := s.Tasks().List(ctx, ListFilter{DestinationStationID: "MULTI-B", State: "accepted", Limit: 50})
+	if err != nil {
+		t.Fatalf("single-station task list: %v", err)
+	}
+	if len(single.Items) != 1 || single.Items[0].TaskID != "task-b" {
+		t.Fatalf("single-station tasks = %v, want task-b", single.Items)
+	}
+}

@@ -150,8 +150,12 @@ export function App() {
           />
         )}
         {showDashboard && route.page === "dashboard" && <DashboardPage />}
-        {showDashboard && route.page === "station" && route.instanceID && route.stationID && (
-          <StationPage instanceID={route.instanceID} stationID={route.stationID} />
+        {showDashboard && route.page === "station" && route.instanceID && (
+          <StationPage
+            instanceID={route.instanceID}
+            stationID={route.stationID}
+            selection={route.stationSelection}
+          />
         )}
         {showDashboard && route.page === "task" && route.instanceID && route.taskID && (
           <TaskPage

@@ -11,6 +11,7 @@ import type {
   SearchResponse,
   StationConfigResponse,
   StationRunsResponse,
+  StationsResponse,
   SystemInfo,
   TreeResponse,
 } from "./types";
@@ -101,6 +102,27 @@ export class ConsoleClient {
     return this.send(
       "GET",
       `/api/console/instances/${enc(instanceID)}/stations/${enc(stationID)}/runs${qs ? "?" + qs : ""}`
+    );
+  };
+
+  stations = (instanceID: string): Promise<StationsResponse> =>
+    this.send("GET", `/api/console/instances/${enc(instanceID)}/stations`);
+
+  listInstanceRuns = (
+    instanceID: string,
+    stationIDs: string[],
+    opts?: { limit?: number; cursor?: string; state?: string; sort?: string; order?: string }
+  ): Promise<StationRunsResponse> => {
+    const params = new URLSearchParams();
+    for (const stationID of stationIDs) params.append("station_id", stationID);
+    if (opts?.limit) params.set("limit", String(opts.limit));
+    if (opts?.cursor) params.set("cursor", opts.cursor);
+    if (opts?.state) params.set("state", opts.state);
+    if (opts?.sort) params.set("sort", opts.sort);
+    if (opts?.order) params.set("order", opts.order);
+    return this.send(
+      "GET",
+      `/api/console/instances/${enc(instanceID)}/runs?${params.toString()}`
     );
   };
 

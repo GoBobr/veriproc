@@ -20,8 +20,10 @@ function jsonOk(body: unknown): Response {
 beforeEach(() => {
   const handler = (input: RequestInfo): Response => {
     const url = String(input);
+    if (url.endsWith("/api/console/instances/eucent/stations"))
+      return jsonOk({ items: [{ station_id: "scecli", paused: false }] });
     if (url.endsWith("/stations/scecli/config")) return jsonOk(okConfig);
-    if (url.endsWith("/stations/scecli/runs") || url.includes("/runs?"))
+    if (url.includes("/api/console/instances/eucent/runs"))
       return jsonOk({ items: [], page_size: 50, ordering: "", filters: {} });
     if (url.endsWith("/api/console/instances"))
       return jsonOk({ items: [], ui: { refresh_interval_ms: 5000 } });

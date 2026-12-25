@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/preact";
 import { StationPage } from "../src/pages/StationPage";
 import { AuthProvider } from "../src/state/auth";
-import type { StationRun, TaskOnlyActivity } from "../src/api/types";
+import type { StationListItem, StationRun, TaskOnlyActivity } from "../src/api/types";
 
 const runs: StationRun[] = [
   {
@@ -54,6 +54,7 @@ function mockAPI(opts?: {
   paused?: boolean;
   nextCursor?: string;
   secondPageRuns?: StationRun[];
+  stations?: StationListItem[];
 }) {
   const calls: { method: string; url: string; body?: unknown }[] = [];
   const handler = (input: RequestInfo, init?: RequestInit): Response => {
@@ -64,16 +65,31 @@ function mockAPI(opts?: {
       url,
       body: init?.body ? JSON.parse(String(init.body)) : undefined,
     });
-    if (url.includes("/stations/scecli/runs")) {
-      const secondPage = url.includes("cursor=page-2");
+    if (url.endsWith("/api/console/instances/eucent/stations")) {
       return json({
-        items: secondPage ? opts?.secondPageRuns ?? [] : opts?.runs ?? runs,
+        items: opts?.stations ?? [
+          { station_id: "scecli", station_name: "SCE CLI", paused: opts?.paused ?? false },
+        ],
+      });
+    }
+    if (url.includes("/api/console/instances/eucent/runs")) {
+      const parsed = new URL(url, "http://console");
+      const stationFilter = parsed.searchParams.getAll("station_id");
+      const secondPage = parsed.searchParams.get("cursor") === "page-2";
+      const pageRuns = (opts?.runs ?? runs).filter(
+        (run) =>
+          stationFilter.length === 0 ||
+          !run.station_id ||
+          stationFilter.includes(run.station_id)
+      );
+      return json({
+        items: secondPage ? opts?.secondPageRuns ?? [] : pageRuns,
         page_size: 50,
         ordering: "",
         filters: {},
         next_cursor: secondPage ? "" : opts?.nextCursor ?? "",
         task_only: opts?.taskOnly ?? [],
-        paused: opts?.paused ?? false,
+        paused: stationFilter.length === 1 ? opts?.paused ?? false : undefined,
       });
     }
     if (url.includes("/tasks/held-1/retry") || url.includes("/tasks/failed-no-run/retry"))
@@ -292,8 +308,8 @@ describe("StationPage select mode", () => {
     await screen.findByText("t-1/r0");
     fireEvent.click(screen.getByText("Select"));
     fireEvent.click(screen.getByLabelText("select t-1/r0"));
-    // change sort column (server-side re-fetch, same items)
-    fireEvent.click(screen.getByText("Created"));
+    // change sort direction (server-side re-fetch, same items)
+    fireEvent.click(screen.getByRole("columnheader", { name: /Created/ }));
     await screen.findByText("t-1/r0");
     expect((screen.getByLabelText("select t-1/r0") as HTMLInputElement).checked).toBe(true);
     expect(screen.getByText(/delete selected/).textContent).toContain("(1)");

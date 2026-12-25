@@ -457,3 +457,57 @@ func TestAPI_WindowTimestamp_CompactNormalized(t *testing.T) {
 		t.Errorf("window.start %q does not appear to be UTC", startStr)
 	}
 }
+
+func TestAPI_TaskList_MultiStationFilter(t *testing.T) {
+	srv, st := newAPI(t)
+	ctx := context.Background()
+	for _, entry := range []struct{ taskID, stationID string }{
+		{"task-l2", "SCENE-L2"},
+		{"task-other", "OTHER-ST"},
+		{"task-third", "THIRD-ST"},
+	} {
+		tk := &store.TaskRecord{
+			TaskID:               entry.taskID,
+			SchemaVersion:        "veriproc.task-submission/v1",
+			DestinationStationID: entry.stationID,
+			WindowStart:          time.Date(2025, 7, 3, 11, 15, 39, 0, time.UTC),
+			WindowEnd:            time.Date(2025, 7, 3, 11, 30, 0, 0, time.UTC),
+			RoutingContent:       json.RawMessage(`{"destination":{"station_id":"` + entry.stationID + `"}}`),
+			RoutingContentHash:   "sha256:routing-test",
+			SubmissionOrigin:     "client",
+			State:                "accepted",
+		}
+		if err := st.Tasks().Insert(ctx, tk); err != nil {
+			t.Fatalf("insert %s: %v", entry.taskID, err)
+		}
+	}
+
+	resp, raw := getJSON(t, srv, "/api/v1/tasks?station_id=SCENE-L2&station_id=THIRD-ST&state=accepted&limit=50")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d body=%s", resp.StatusCode, raw)
+	}
+	var page struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &page); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, item := range page.Items {
+		got[item["task_id"].(string)] = true
+	}
+	if len(got) != 2 || !got["task-l2"] || !got["task-third"] {
+		t.Fatalf("multi-station tasks = %v, want task-l2 and task-third", got)
+	}
+
+	resp, raw = getJSON(t, srv, "/api/v1/tasks?station_id=OTHER-ST")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("single status = %d body=%s", resp.StatusCode, raw)
+	}
+	if err := json.Unmarshal(raw, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0]["task_id"] != "task-other" {
+		t.Fatalf("single-station tasks = %v, want task-other", page.Items)
+	}
+}

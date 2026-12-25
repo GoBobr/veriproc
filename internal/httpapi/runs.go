@@ -233,7 +233,7 @@ func (h *runHandler) listRunsResponse(r *http.Request, mutate ...func(*store.Run
 	q := r.URL.Query()
 	f := store.RunListFilter{
 		TaskID:            q.Get("task_id"),
-		StationID:         q.Get("station_id"),
+		StationIDs:        nonEmptyQueryValues(q, "station_id"),
 		StationRevisionID: q.Get("station_revision_id"),
 		Canonicality:      q.Get("canonicality"),
 		Fingerprint:       q.Get("fingerprint"),
@@ -700,6 +700,17 @@ func writeRunErr(w http.ResponseWriter, r *http.Request, err error) {
 	default:
 		apierr.Write(w, r, http.StatusInternalServerError, apierr.CodeInternal, "internal error")
 	}
+}
+
+func nonEmptyQueryValues(q map[string][]string, key string) []string {
+	values := q[key]
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func echoFilters(q map[string][]string) map[string]string {

@@ -188,15 +188,15 @@ export function StationRow({ instanceID, row, onChanged }: Props) {
 
   return (
     <div class="station-row" data-station={row.station_id} data-paused={row.paused ? "true" : undefined}>
-      <div
+      <a
         class="station-label"
+        href={stationHref(instanceID, row.station_id)}
         onContextMenu={onLabelContext}
-        onClick={() => window.open(stationHref(instanceID, row.station_id), "_blank")}
-        title={`${row.station_name || row.station_id} — click to open station view`}
+        title={`${row.station_name || row.station_id} — open station view`}
       >
         {row.station_name || row.station_id}
         {row.paused && <span class="paused-badge">PAUSED</span>}
-      </div>
+      </a>
       <div class="slot-strip">
         {slots.map((s, i) => {
           const taskOnly = isTaskOnly(s);

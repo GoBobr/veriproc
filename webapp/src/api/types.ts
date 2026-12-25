@@ -245,11 +245,22 @@ export interface StationRun {
 
 export interface TaskOnlyActivity {
   task_id: string;
+  station_id?: string;
   state: "accepted" | "failed" | string;
   created_at?: string;
   start?: string;
   end?: string;
   failure_summary?: string;
+}
+
+export interface StationListItem {
+  station_id: string;
+  station_name?: string;
+  paused: boolean;
+}
+
+export interface StationsResponse {
+  items: StationListItem[] | null;
 }
 
 export interface StationRunsResponse {

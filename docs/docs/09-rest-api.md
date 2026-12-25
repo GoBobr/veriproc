@@ -144,9 +144,18 @@ curl -X POST http://localhost:8080/api/v1/tasks \
 
 List endpoints accept query parameters for filtering and `limit`/`cursor` for pagination.
 
-- **Tasks:** `station_id`, `state`, `split_group_id`, `parent_task_id`, `limit`, `cursor`.
-- **Runs:** `task_id`, `state`, `canonicality`, `station_id`, `limit`, `cursor`.
+- **Tasks:** `station_id` (repeatable to select multiple stations), `state`, `split_group_id`,
+  `parent_task_id`, `limit`, `cursor`.
+- **Runs:** `task_id`, `state`, `canonicality`, `station_id` (repeatable to select multiple stations),
+  `limit`, `cursor`.
 - **Groups:** `state`, `limit`.
+
+Repeated `station_id` values select the union of matching stations, preserving global ordering and cursor
+pagination across the combined result; a single `station_id` behaves as before. For example:
+
+```bash
+curl 'http://localhost:8080/api/v1/runs?station_id=scen-clim&station_id=scene-l2&limit=50'
+```
 
 Run responses expose operator-facing states. `queued` covers runs that are ready
 for dispatch or already submitted to the scheduler but not yet observed running;

@@ -41,6 +41,16 @@ describe("StationRow", () => {
     expect(screen.getByText("✗ 1")).toBeInTheDocument();
   });
 
+  it("station label is a same-window anchor rather than a new tab", () => {
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    render(wrap("viewer", <StationRow instanceID="inst" row={row()} onChanged={() => {}} />));
+    const label = screen.getByText("Station A").closest("a");
+    expect(label).toBeTruthy();
+    expect(label!.getAttribute("href")).toBe("#/instances/inst/stations/st-a");
+    expect(label!.getAttribute("target")).toBeNull();
+    expect(open).not.toHaveBeenCalledWith("#/instances/inst/stations/st-a", "_blank");
+  });
+
   it("station context menu is read-only for viewers", () => {
     render(wrap("viewer", <StationRow instanceID="inst" row={row()} onChanged={() => {}} />));
     const label = screen.getByText("Station A");

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { useAuth } from "../state/auth";
 import { usePoll } from "../state/poll";
+import { stationSelectionHref } from "../state/router";
 import { StationRow } from "./StationRow";
 import type { InstanceInfo } from "../api/types";
 
@@ -125,9 +126,18 @@ export function InstanceBlock({ instance, refreshIntervalMs, completedVisibility
     <div class={`instance-block${degraded || accessDenied ? " degraded" : ""}`} data-instance={instance.id}>
       <div class="instance-header">
         <h3>{instance.title}</h3>
-        <span class={degraded || accessDenied ? "health-bad" : "health-ok"}>
-          {accessDenied ? "NO ACCESS" : degraded ? "DEGRADED" : "OK"}
-        </span>
+        <div class="instance-header-actions">
+          <a
+            class="station-view-link"
+            href={stationSelectionHref(instance.id, { mode: "all" })}
+            title="Open station activity for all stations"
+          >
+            Station view →
+          </a>
+          <span class={degraded || accessDenied ? "health-bad" : "health-ok"}>
+            {accessDenied ? "NO ACCESS" : degraded ? "DEGRADED" : "OK"}
+          </span>
+        </div>
       </div>
       <div class="preset-row">
         <span>since</span>

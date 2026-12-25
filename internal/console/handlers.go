@@ -153,6 +153,44 @@ func (g *Gateway) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, view)
 }
 
+// handleListStations proxies the upstream station listing for the instance's
+// station filter and paused-state markers. Read-only.
+func (g *Gateway) handleListStations(w http.ResponseWriter, r *http.Request) {
+	instanceID := r.PathValue("instance_id")
+	inst, ok := g.instance(instanceID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "unknown_instance", "instance not configured")
+		return
+	}
+	items, err := inst.client.Stations(r.Context())
+	if err != nil {
+		writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
+		return
+	}
+	if items == nil {
+		items = []StationListItem{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// handleListInstanceRuns proxies a run-list query for one or more stations to
+// the upstream instance. The frontend sends the explicit station set, so an
+// absent station_id is rejected instead of becoming an implicit all-runs query.
+func (g *Gateway) handleListInstanceRuns(w http.ResponseWriter, r *http.Request) {
+	instanceID := r.PathValue("instance_id")
+	inst, ok := g.instance(instanceID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "unknown_instance", "instance not configured")
+		return
+	}
+	stationIDs := cleanStationIDs(r.URL.Query()["station_id"])
+	if len(stationIDs) == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "at least one station_id query param required")
+		return
+	}
+	g.listRunsForStations(w, r, inst, stationIDs)
+}
+
 func (g *Gateway) handlePauseStation(w http.ResponseWriter, r *http.Request) {
 	g.stationControl(w, r, "pause", func(inst *upstreamInstance, stationID string) (map[string]any, error) {
 		return inst.client.PauseStation(r.Context(), stationID)
@@ -859,10 +897,11 @@ func (g *Gateway) handleGetTask(w http.ResponseWriter, r *http.Request) {
 }
 
 // taskOnlyActivity fetches recent accepted/failed tasks which never created
-// a run. Task records are a bounded, best-effort side collection: failures
-// return an empty collection and never fail the station's run list. A
-// run-state filter only includes task-only records of the same state.
-func (g *Gateway) taskOnlyActivity(ctx context.Context, inst *upstreamInstance, stationID, stateFilter string) []TaskOnlyActivity {
+// a run for the selected station set. Task records are a bounded, best-effort
+// side collection: failures return an empty collection and never fail the
+// station's run list. A run-state filter only includes task-only records of
+// the same state.
+func (g *Gateway) taskOnlyActivity(ctx context.Context, inst *upstreamInstance, stationIDs []string, stateFilter string) []TaskOnlyActivity {
 	states := make([]string, 0, 2)
 	switch stateFilter {
 	case "":
@@ -877,7 +916,9 @@ func (g *Gateway) taskOnlyActivity(ctx context.Context, inst *upstreamInstance, 
 	seen := make(map[string]struct{})
 	for _, state := range states {
 		q := url.Values{}
-		q.Set("station_id", stationID)
+		for _, stationID := range stationIDs {
+			q.Add("station_id", stationID)
+		}
 		q.Set("state", state)
 		q.Set("limit", "200")
 		items, err := inst.client.ListTasks(ctx, q)
@@ -903,6 +944,7 @@ func (g *Gateway) taskOnlyActivity(ctx context.Context, inst *upstreamInstance, 
 			}
 			item := TaskOnlyActivity{
 				TaskID:         taskID,
+				StationID:      stringField(task, "station_id"),
 				State:          actualState,
 				FailureSummary: stringField(task, "failure_summary"),
 				CreatedAt:      stringField(task, "created_at"),
@@ -927,6 +969,52 @@ func stringField(m map[string]any, key string) string {
 	return v
 }
 
+// cleanStationIDs returns non-empty, de-duplicated station identifiers while
+// preserving their requested order.
+func cleanStationIDs(values []string) []string {
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, duplicate := seen[value]; duplicate {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	return out
+}
+
+// listRunsForStations proxies a run-list query for the selected stations and
+// enriches the response with task-only activity plus single-station paused
+// state. Shared by the instance-level and legacy path-scoped handlers.
+func (g *Gateway) listRunsForStations(w http.ResponseWriter, r *http.Request, inst *upstreamInstance, stationIDs []string) {
+	q := r.URL.Query()
+	stateFilter := q.Get("state")
+	q.Del("station_id")
+	for _, stationID := range stationIDs {
+		q.Add("station_id", stationID)
+	}
+	out, err := inst.client.ListRuns(r.Context(), q)
+	if err != nil {
+		writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
+		return
+	}
+	out.TaskOnly = g.taskOnlyActivity(r.Context(), inst, stationIDs, stateFilter)
+	out.Paused = nil
+	if len(stationIDs) == 1 {
+		// Best-effort: surface the station's paused state only for a
+		// single-station query. A summary failure never fails the run list.
+		if sum, serr := inst.client.StationSummary(r.Context(), stationIDs[0], time.Time{}); serr == nil {
+			paused := sum.Paused
+			out.Paused = &paused
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 // handleListStationRuns proxies a run-list query to the upstream instance,
 // scoped to a specific station. It passes through pagination, sorting, and
 // state filter query params. The response additionally carries accepted and
@@ -940,23 +1028,7 @@ func (g *Gateway) handleListStationRuns(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, "unknown_instance", "instance not configured")
 		return
 	}
-	q := r.URL.Query()
-	stateFilter := q.Get("state")
-	q.Set("station_id", stationID)
-	out, err := inst.client.ListRuns(r.Context(), q)
-	if err != nil {
-		writeErr(w, httpStatusFromUpstream(err), "upstream_failed", err.Error())
-		return
-	}
-	out.TaskOnly = g.taskOnlyActivity(r.Context(), inst, stationID, stateFilter)
-	// Best-effort: also surface the station's paused state so the station
-	// view can render a state-aware pause toggle. A summary failure never
-	// fails the run list itself.
-	if sum, serr := inst.client.StationSummary(r.Context(), stationID, time.Time{}); serr == nil {
-		paused := sum.Paused
-		out.Paused = &paused
-	}
-	writeJSON(w, http.StatusOK, out)
+	g.listRunsForStations(w, r, inst, []string{stationID})
 }
 
 func (g *Gateway) handleTaskRuns(w http.ResponseWriter, r *http.Request) {

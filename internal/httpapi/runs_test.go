@@ -440,3 +440,68 @@ func TestAPI_RunNotComplete_BeforeFinalization_5_6(t *testing.T) {
 		t.Errorf("unexpected pre-finalize state: %v", body["state"])
 	}
 }
+
+func TestAPI_RunList_MultiStationFilter(t *testing.T) {
+	a := newRunAPI(t)
+	ctx := context.Background()
+	taskID := a.submitOne(t)
+	a.tickN(t, 6)
+	tk, err := a.st.Tasks().Get(ctx, taskID)
+	if err != nil {
+		t.Fatalf("get submitted task: %v", err)
+	}
+
+	otherRev := &store.StationRevisionRecord{
+		RevisionID: "rev-OTHER-ST", StationID: "OTHER-ST", StationName: "Other",
+		ContentHash: "sha256:other-st", SchemaVersion: "veriproc.station/v1",
+	}
+	if err := a.st.Stations().Insert(ctx, otherRev); err != nil {
+		t.Fatalf("insert station: %v", err)
+	}
+	otherTask := &store.TaskRecord{
+		TaskID: "OTHER-ST-20250703T120000000-abcdef", SchemaVersion: "veriproc.task-submission/v1",
+		DestinationStationID: "OTHER-ST",
+		WindowStart:          time.Date(2025, 7, 3, 11, 15, 0, 0, time.UTC),
+		WindowEnd:            time.Date(2025, 7, 3, 11, 30, 0, 0, time.UTC),
+		RoutingContent:       json.RawMessage(`{"destination":{"station_id":"OTHER-ST"}}`),
+		RoutingContentHash:   "sha256:routing-other", SubmissionOrigin: "client", State: "failed",
+	}
+	if err := a.st.Tasks().Insert(ctx, otherTask); err != nil {
+		t.Fatalf("insert other task: %v", err)
+	}
+	otherRun := &store.RunRecord{
+		RunID: "run-other", TaskID: otherTask.TaskID, StationRevisionID: otherRev.RevisionID,
+		RetryIndex: 0, WorkingRoot: "/wr/other", State: "failed", Canonicality: "pending",
+	}
+	if err := a.st.Runs().Insert(ctx, otherRun); err != nil {
+		t.Fatalf("insert other run: %v", err)
+	}
+
+	resp, body := getJSONMap(t, a.srv, "/api/v1/runs?station_id=SCENE-L2&station_id=OTHER-ST&sort=run_id&order=ASC&limit=50")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d body=%v", resp.StatusCode, body)
+	}
+	items, _ := body["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("multi-station runs = %d, want 2: %v", len(items), body)
+	}
+	stations := map[string]bool{}
+	runIDs := map[string]bool{}
+	for _, raw := range items {
+		item := raw.(map[string]any)
+		stations[item["station_id"].(string)] = true
+		runIDs[item["run_id"].(string)] = true
+	}
+	if !stations["SCENE-L2"] || !stations["OTHER-ST"] || !runIDs[tk.LatestRunID] || !runIDs["run-other"] {
+		t.Fatalf("multi-station runs = %v, want both stations and runs", items)
+	}
+
+	resp, body = getJSONMap(t, a.srv, "/api/v1/runs?station_id=OTHER-ST")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("single status = %d body=%v", resp.StatusCode, body)
+	}
+	items, _ = body["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["run_id"] != "run-other" {
+		t.Fatalf("single-station runs = %v, want only run-other", items)
+	}
+}

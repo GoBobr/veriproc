@@ -153,10 +153,10 @@ func (h *taskHandler) get(w http.ResponseWriter, r *http.Request) {
 func (h *taskHandler) list(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := store.ListFilter{
-		DestinationStationID: q.Get("station_id"),
-		State:                q.Get("state"),
-		ParentTaskID:         q.Get("parent_task_id"),
-		SplitGroupID:         q.Get("split_group_id"),
+		DestinationStationIDs: nonEmptyQueryValues(q, "station_id"),
+		State:                 q.Get("state"),
+		ParentTaskID:          q.Get("parent_task_id"),
+		SplitGroupID:          q.Get("split_group_id"),
 	}
 	if v := q.Get("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {

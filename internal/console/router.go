@@ -28,6 +28,8 @@ func (g *Gateway) Router(webapp fs.FS) http.Handler {
 	api.HandleFunc("GET /api/console/instances", g.handleListInstances)
 	api.HandleFunc("GET /api/console/info", g.handleSystemInfo)
 	api.HandleFunc("GET /api/console/instances/{instance_id}/dashboard", g.handleDashboard)
+	api.HandleFunc("GET /api/console/instances/{instance_id}/stations", g.handleListStations)
+	api.HandleFunc("GET /api/console/instances/{instance_id}/runs", g.handleListInstanceRuns)
 	api.HandleFunc("GET /api/console/instances/{instance_id}/stations/{station_id}/runs", g.handleListStationRuns)
 	api.HandleFunc("GET /api/console/instances/{instance_id}/stations/{station_id}/config", g.handleStationConfig)
 	api.HandleFunc("POST /api/console/instances/{instance_id}/stations/{station_id}/pause", g.handlePauseStation)

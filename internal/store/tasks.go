@@ -228,15 +228,16 @@ func (r *TaskRepo) SetCanonicalRun(ctx context.Context, taskID string, retryInde
 
 // ListFilter constrains List queries. Zero values mean "no filter".
 type ListFilter struct {
-	DestinationStationID string
-	State                string
-	ParentTaskID         string
-	SplitGroupID         string
-	Force                *bool
-	CreatedBefore        time.Time
-	CreatedAfter         time.Time
-	WindowOverlapStart   time.Time
-	WindowOverlapEnd     time.Time
+	DestinationStationID  string
+	DestinationStationIDs []string
+	State                 string
+	ParentTaskID          string
+	SplitGroupID          string
+	Force                 *bool
+	CreatedBefore         time.Time
+	CreatedAfter          time.Time
+	WindowOverlapStart    time.Time
+	WindowOverlapEnd      time.Time
 
 	// Pagination cursor. If non-zero, only tasks strictly older (created_at,
 	// task_id) than the cursor are returned.
@@ -277,9 +278,18 @@ func (r *TaskRepo) List(ctx context.Context, f ListFilter) (*ListPage, error) {
 		conds []string
 		args  []any
 	)
-	if f.DestinationStationID != "" {
-		conds = append(conds, "destination_station_id = ?")
-		args = append(args, f.DestinationStationID)
+	if f.DestinationStationID != "" || len(f.DestinationStationIDs) > 0 {
+		stationIDs := make([]string, 0, len(f.DestinationStationIDs)+1)
+		if f.DestinationStationID != "" {
+			stationIDs = append(stationIDs, f.DestinationStationID)
+		}
+		stationIDs = append(stationIDs, f.DestinationStationIDs...)
+		placeholders := strings.Repeat("?,", len(stationIDs))
+		placeholders = placeholders[:len(placeholders)-1]
+		conds = append(conds, "destination_station_id IN ("+placeholders+")")
+		for _, stationID := range stationIDs {
+			args = append(args, stationID)
+		}
 	}
 	if f.State != "" {
 		conds = append(conds, "state = ?")

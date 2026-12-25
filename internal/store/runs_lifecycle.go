@@ -386,6 +386,7 @@ func (r *RunRepo) ListByStates(ctx context.Context, states ...string) ([]*RunRec
 type RunListFilter struct {
 	TaskID            string
 	StationID         string
+	StationIDs        []string
 	StationRevisionID string
 	State             string
 	States            []string
@@ -464,10 +465,19 @@ func (r *RunRepo) List(ctx context.Context, f RunListFilter) (*RunListPage, erro
 		conds = append(conds, "station_revision_id = ?")
 		args = append(args, f.StationRevisionID)
 	}
-	if f.StationID != "" {
+	if f.StationID != "" || len(f.StationIDs) > 0 {
+		stationIDs := make([]string, 0, len(f.StationIDs)+1)
+		if f.StationID != "" {
+			stationIDs = append(stationIDs, f.StationID)
+		}
+		stationIDs = append(stationIDs, f.StationIDs...)
+		placeholders := strings.Repeat("?,", len(stationIDs))
+		placeholders = placeholders[:len(placeholders)-1]
 		conds = append(conds,
-			"station_revision_id IN (SELECT revision_id FROM station_revisions WHERE station_id = ?)")
-		args = append(args, f.StationID)
+			"station_revision_id IN (SELECT revision_id FROM station_revisions WHERE station_id IN ("+placeholders+"))")
+		for _, stationID := range stationIDs {
+			args = append(args, stationID)
+		}
 	}
 	if f.State != "" {
 		conds = append(conds, "state = ?")

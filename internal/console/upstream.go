@@ -374,6 +374,7 @@ func (c *HTTPUpstreamClient) ListTasks(ctx context.Context, query url.Values) ([
 // from run items so task-only records cannot be mistaken for synthetic runs.
 type TaskOnlyActivity struct {
 	TaskID         string `json:"task_id"`
+	StationID      string `json:"station_id,omitempty"`
 	State          string `json:"state"`
 	CreatedAt      string `json:"created_at,omitempty"`
 	Start          string `json:"start,omitempty"`

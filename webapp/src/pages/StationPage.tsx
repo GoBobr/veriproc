@@ -1,15 +1,21 @@
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { useAuth } from "../state/auth";
 import { useFetch, usePoll } from "../state/poll";
-import { taskHref } from "../state/router";
+import { stationSelectionHref, taskHref, type StationSelection } from "../state/router";
 import { StationConfigDialog } from "../components/StationConfigDialog";
 import { BulkPublicationDialog } from "../components/BulkPublicationDialog";
 import { DeleteDialog, type DeleteTarget } from "../components/DeleteDialog";
-import type { StationRun, StationRunsResponse, TaskOnlyActivity } from "../api/types";
+import type {
+  StationListItem,
+  StationRun,
+  StationRunsResponse,
+  TaskOnlyActivity,
+} from "../api/types";
 
 interface Props {
   instanceID: string;
-  stationID: string;
+  stationID?: string;
+  selection?: StationSelection;
 }
 
 type SortCol = "run_id" | "created_at" | "task_id" | "elapsed";
@@ -17,6 +23,49 @@ type SortDir = "ASC" | "DESC";
 
 const POLL_INTERVAL_MS = 5000;
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
+
+function selectionKey(selection: StationSelection): string {
+  if (selection.mode === "all") return "all";
+  if (selection.mode === "none") return "none";
+  return "stations:" + selection.stationIDs.join("\u0000");
+}
+
+function initialSelection(stationID?: string, selection?: StationSelection): StationSelection {
+  if (selection) return selection;
+  if (stationID) return { mode: "stations", stationIDs: [stationID] };
+  return { mode: "all" };
+}
+
+function sameStationSet(ids: string[], other: string[]): boolean {
+  if (ids.length !== other.length) return false;
+  const set = new Set(ids);
+  return other.every((id) => set.has(id));
+}
+
+function selectionSummary(selection: StationSelection): string {
+  if (selection.mode === "all") return "all stations";
+  if (selection.mode === "none") return "no stations";
+  const ids = selection.stationIDs;
+  if (ids.length === 1) return ids[0];
+  if (ids.length <= 3) return ids.join(" + ");
+  return `${ids.slice(0, 3).join(" + ")} + ${ids.length - 3} more`;
+}
+
+function emptyRunsResponse(pageSize: number): StationRunsResponse {
+  return {
+    items: [],
+    page_size: pageSize,
+    ordering: "",
+    filters: {},
+    task_only: [],
+  };
+}
+
+function resolveStationIDs(selection: StationSelection, stations: StationListItem[]): string[] {
+  if (selection.mode === "none") return [];
+  if (selection.mode === "all") return stations.map((station) => station.station_id);
+  return selection.stationIDs;
+}
 
 // Map a run state to the dashboard slot kind for colour reuse.
 function stateToKind(state: string): string {
@@ -80,6 +129,7 @@ interface TaskOnlyTableProps {
   items: TaskOnlyActivity[];
   instanceID: string;
   paused?: boolean;
+  stationPaused?: Map<string, boolean>;
   isOperator: boolean;
   onRetry: (taskID: string) => void;
   onDelete: (taskID: string) => void;
@@ -94,6 +144,7 @@ function TaskOnlyTable({
   items,
   instanceID,
   paused,
+  stationPaused,
   isOperator,
   onRetry,
   onDelete,
@@ -114,80 +165,88 @@ function TaskOnlyTable({
           </tr>
         </thead>
         <tbody>
-          {items.map((task) => (
-            <tr key={task.task_id} data-task-id={task.task_id}>
-              <td class="run-id-cell">
-                <a
-                  href={taskHref(instanceID, task.task_id)}
-                  target="_blank"
-                  rel="noopener"
-                  title="open task without a run"
-                >
-                  {task.task_id}
-                </a>
-              </td>
-              <td>
-                <span class={`status-btn ${kind}`} data-kind={kind}>
-                  {task.state}
-                </span>
-              </td>
-              <td class="mono">{fmtTime(task.created_at)}</td>
-              <td class="mono">
-                {task.start || task.end
-                  ? `${fmtTime(task.start)} → ${fmtTime(task.end)}`
-                  : "—"}
-              </td>
-              <td class="task-only-detail">
-                {kind === "failed"
-                  ? task.failure_summary || "Task failed before a run was created."
-                  : paused
-                    ? "Station paused — accepted task is held before admission; no run yet."
-                    : "Accepted and waiting for admission; no run has been created yet."}
-              </td>
-              <td class="actions-col">
-                <button
-                  class="secondary small task-open"
-                  title="open task without a run"
-                  onClick={() =>
-                    window.open(taskHref(instanceID, task.task_id), "_blank")
-                  }
-                >
-                  Open
-                </button>
-                {isOperator && kind === "failed" && (
-                  <>
-                    {" "}
-                    <button
-                      class="secondary small task-retry"
-                      title="retry this task"
-                      onClick={() => onRetry(task.task_id)}
-                    >
-                      Retry
-                    </button>
-                  </>
-                )}
-                {isOperator && (
-                  <>
-                    {" "}
-                    <button
-                      class="icon-btn task-delete"
-                      title="delete this task"
-                      onClick={() => onDelete(task.task_id)}
-                    >
-                      🗑
-                    </button>
-                  </>
-                )}
-              </td>
-            </tr>
-          ))}
+          {items.map((task) => {
+            const pausedHere =
+              paused !== undefined
+                ? paused
+                : task.station_id
+                  ? stationPaused?.get(task.station_id)
+                  : undefined;
+            return (
+              <tr key={task.task_id} data-task-id={task.task_id}>
+                <td class="run-id-cell">
+                  <a
+                    href={taskHref(instanceID, task.task_id)}
+                    target="_blank"
+                    rel="noopener"
+                    title="open task without a run"
+                  >
+                    {task.task_id}
+                  </a>
+                </td>
+                <td>
+                  <span class={`status-btn ${kind}`} data-kind={kind}>
+                    {task.state}
+                  </span>
+                </td>
+                <td class="mono">{fmtTime(task.created_at)}</td>
+                <td class="mono">
+                  {task.start || task.end
+                    ? `${fmtTime(task.start)} → ${fmtTime(task.end)}`
+                    : "—"}
+                </td>
+                <td class="task-only-detail">
+                  {kind === "failed"
+                    ? task.failure_summary || "Task failed before a run was created."
+                    : pausedHere
+                      ? "Station paused — accepted task is held before admission; no run yet."
+                      : "Accepted and waiting for admission; no run has been created yet."}
+                </td>
+                <td class="actions-col">
+                  <button
+                    class="secondary small task-open"
+                    title="open task without a run"
+                    onClick={() =>
+                      window.open(taskHref(instanceID, task.task_id), "_blank")
+                    }
+                  >
+                    Open
+                  </button>
+                  {isOperator && kind === "failed" && (
+                    <>
+                      {" "}
+                      <button
+                        class="secondary small task-retry"
+                        title="retry this task"
+                        onClick={() => onRetry(task.task_id)}
+                      >
+                        Retry
+                      </button>
+                    </>
+                  )}
+                  {isOperator && (
+                    <>
+                      {" "}
+                      <button
+                        class="icon-btn task-delete"
+                        title="delete this task"
+                        onClick={() => onDelete(task.task_id)}
+                      >
+                        🗑
+                      </button>
+                    </>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </section>
   );
 }
 
-export function StationPage({ instanceID, stationID }: Props) {
+export function StationPage({ instanceID, stationID, selection }: Props) {
   const { client, session } = useAuth();
   const isOperator = session?.role === "operator";
 
@@ -200,7 +259,7 @@ export function StationPage({ instanceID, stationID }: Props) {
     : POLL_INTERVAL_MS;
 
   // Sorting + pagination state.
-  const [sortCol, setSortCol] = useState<SortCol>("run_id");
+  const [sortCol, setSortCol] = useState<SortCol>("created_at");
   const [sortDir, setSortDir] = useState<SortDir>("DESC");
   const [pageSize, setPageSize] = useState(50);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -215,6 +274,56 @@ export function StationPage({ instanceID, stationID }: Props) {
   const [deleteTargets, setDeleteTargets] = useState<DeleteTarget[] | null>(null);
   const [bulkRepublishOpen, setBulkRepublishOpen] = useState(false);
 
+  // Station list for the filter dropdown and per-station paused markers.
+  const stationListQ = usePoll(
+    () => client.stations(instanceID),
+    refreshInterval,
+    [instanceID, session?.token]
+  );
+  const stations = useMemo(
+    () => stationListQ.data?.items ?? [],
+    [stationListQ.data]
+  );
+  const stationsReady = stationListQ.data !== null || !!stationListQ.error;
+  const stationPaused = useMemo(
+    () => new Map(stations.map((station) => [station.station_id, station.paused])),
+    [stations]
+  );
+
+  // Selection state mirrors the route-driven selection while remaining usable
+  // for direct component renders. User changes update the URL hash; back/forward
+  // route updates sync back into local state.
+  const [selectionState, setSelectionState] = useState<StationSelection>(() =>
+    initialSelection(stationID, selection)
+  );
+  const propSelectionKey = selection ? selectionKey(selection) : "";
+  useEffect(() => {
+    if (!selection) return;
+    if (selectionKey(selection) === selectionKey(selectionState)) return;
+    setSelectionState(selection);
+    setCursor(null);
+    setCursorStack([]);
+    setSelected(new Set());
+  }, [propSelectionKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!filterOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (!filterRef.current?.contains(e.target as Node)) setFilterOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFilterOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [filterOpen]);
+
   // Sync page size once UI config is loaded.
   useEffect(() => {
     if (defaultPageSize > 0 && pageSize === 50 && defaultPageSize !== 50) {
@@ -222,27 +331,41 @@ export function StationPage({ instanceID, stationID }: Props) {
     }
   }, [defaultPageSize]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const resolvedStationIDs = useMemo(
+    () => resolveStationIDs(selectionState, stations),
+    [selectionState, stations]
+  );
+  const stationQueryKey = resolvedStationIDs.join("\u0000");
+  const runsActive = resolvedStationIDs.length > 0;
+  const allStationsLoading = selectionState.mode === "all" && !stationsReady;
+  const singleStation =
+    resolvedStationIDs.length === 1 ? resolvedStationIDs[0] : undefined;
+
   // Fetch runs with polling. When sorting by "elapsed" (a computed field),
   // we fetch with the default run_id sort and re-sort client-side.
   const serverSort = sortCol === "elapsed" ? "run_id" : sortCol;
   const runsQ = usePoll(
-    () =>
-      client.listStationRuns(instanceID, stationID, {
+    () => {
+      if (resolvedStationIDs.length === 0) {
+        return Promise.resolve(emptyRunsResponse(pageSize));
+      }
+      return client.listInstanceRuns(instanceID, resolvedStationIDs, {
         limit: pageSize,
         cursor: cursor ?? undefined,
         sort: serverSort,
         order: sortDir,
-      }),
+      });
+    },
     refreshInterval,
-    [instanceID, stationID, pageSize, cursor, serverSort, sortDir]
+    [instanceID, stationQueryKey, pageSize, cursor, serverSort, sortDir]
   );
 
-  const data = runsQ.data as StationRunsResponse | null;
+  const data = runsActive ? (runsQ.data as StationRunsResponse | null) : null;
   const rawRuns = data?.items ?? [];
   const hasNext = !!data?.next_cursor;
-  // paused is a best-effort field supplied by the gateway via the station
-  // summary; undefined means the state is unknown (badge hidden).
-  const paused = data?.paused;
+  // paused is a best-effort single-station field supplied by the gateway;
+  // multi-station responses omit it and the badge stays hidden.
+  const paused = singleStation ? data?.paused : undefined;
   // Task-only activity is independent of run cursor pagination and remains
   // available while the operator changes run pages.
   const taskOnly = data?.task_only ?? [];
@@ -261,6 +384,46 @@ export function StationPage({ instanceID, stationID }: Props) {
     });
     return sorted;
   }, [rawRuns, sortCol, sortDir]);
+
+  const resetRunView = () => {
+    setCursor(null);
+    setCursorStack([]);
+    setSelected(new Set());
+  };
+
+  const applySelection = (next: StationSelection) => {
+    let canonical = next;
+    if (next.mode === "stations") {
+      const ids = next.stationIDs.filter((id, index, arr) => !!id && arr.indexOf(id) === index);
+      if (ids.length === 0) {
+        canonical = { mode: "none" };
+      } else if (
+        stations.length > 0 &&
+        sameStationSet(ids, stations.map((station) => station.station_id))
+      ) {
+        canonical = { mode: "all" };
+      } else {
+        canonical = { mode: "stations", stationIDs: ids };
+      }
+    }
+    setSelectionState(canonical);
+    resetRunView();
+    const href = stationSelectionHref(instanceID, canonical);
+    if (location.hash !== href) location.hash = href;
+  };
+
+  const isStationChecked = (stationID: string) => {
+    if (selectionState.mode === "all") return true;
+    if (selectionState.mode === "none") return false;
+    return selectionState.stationIDs.includes(stationID);
+  };
+
+  const toggleStation = (stationID: string) => {
+    const next = new Set(resolvedStationIDs);
+    if (next.has(stationID)) next.delete(stationID);
+    else next.add(stationID);
+    applySelection({ mode: "stations", stationIDs: [...next] });
+  };
 
   const toggleSort = (col: SortCol) => {
     if (sortCol === col) {
@@ -345,18 +508,88 @@ export function StationPage({ instanceID, stationID }: Props) {
     runsQ.refresh();
   };
 
-  const pageTitle = useMemo(
-    () => `${instanceID} / ${stationID}`,
-    [instanceID, stationID]
-  );
+  const summary = selectionSummary(selectionState);
+  const selectionTooltip =
+    selectionState.mode === "stations"
+      ? selectionState.stationIDs.join(", ")
+      : summary;
+  const noStationsMessage =
+    selectionState.mode === "all" && stationsReady
+      ? "No stations configured for this instance."
+      : "No stations selected — use Select all or pick stations.";
 
   return (
     <div class="station-page">
       <div class="station-page-header">
         <div class="station-page-title-row">
           <a href="#/" class="back-link">← Dashboard</a>
-          <h2>{pageTitle}</h2>
-          {paused !== undefined && (
+          <h2 class="station-page-title">
+            <span class="station-page-instance">{instanceID} / </span>
+            <span class="station-filter" ref={filterRef}>
+              <button
+                type="button"
+                class="station-filter-trigger"
+                onClick={() => setFilterOpen((v) => !v)}
+                aria-haspopup="true"
+                aria-expanded={filterOpen}
+                title={`Stations: ${selectionTooltip}`}
+              >
+                <span class="station-filter-summary">{summary}</span>
+                <span class="station-filter-chevron" aria-hidden="true"> ▾</span>
+              </button>
+              {filterOpen && (
+                <div class="station-filter-menu" role="group" aria-label="Station filter">
+                  <div class="station-filter-actions">
+                    <button
+                      type="button"
+                      class="secondary small"
+                      onClick={() => applySelection({ mode: "all" })}
+                    >
+                      Select all
+                    </button>
+                    <button
+                      type="button"
+                      class="secondary small"
+                      onClick={() => applySelection({ mode: "none" })}
+                    >
+                      Unselect all
+                    </button>
+                  </div>
+                  <div class="station-filter-list">
+                    {stations.map((station) => (
+                      <label
+                        class="station-filter-item"
+                        key={station.station_id}
+                        title={station.station_name || station.station_id}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isStationChecked(station.station_id)}
+                          onChange={() => toggleStation(station.station_id)}
+                          aria-label={`station ${station.station_id}`}
+                        />
+                        <span class="station-filter-id">{station.station_id}</span>
+                        {station.station_name && station.station_name !== station.station_id && (
+                          <span class="station-filter-name">{station.station_name}</span>
+                        )}
+                        {station.paused && (
+                          <span class="station-filter-paused" title="station is paused">
+                            paused
+                          </span>
+                        )}
+                      </label>
+                    ))}
+                    {stations.length === 0 && (
+                      <div class="station-filter-empty">
+                        {stationsReady ? "No stations configured" : "Loading stations…"}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </span>
+          </h2>
+          {singleStation && paused !== undefined && (
             <span
               class={paused ? "station-state-badge paused" : "station-state-badge active"}
               title={paused ? "station is paused: ready runs are not dispatched" : "station is active"}
@@ -367,21 +600,36 @@ export function StationPage({ instanceID, stationID }: Props) {
           {isOperator && (
             <button
               class="secondary small"
+              disabled={!singleStation}
               onClick={() => {
+                if (!singleStation) return;
                 const op = paused
-                  ? client.unpauseStation(instanceID, stationID)
-                  : client.pauseStation(instanceID, stationID);
+                  ? client.unpauseStation(instanceID, singleStation)
+                  : client.pauseStation(instanceID, singleStation);
                 void op.then(() => runsQ.refresh());
               }}
-              title={paused ? "Resume dispatching of this station's ready runs" : "Stop dispatching this station's ready runs"}
+              title={
+                singleStation
+                  ? paused
+                    ? "Resume dispatching of this station's ready runs"
+                    : "Stop dispatching this station's ready runs"
+                  : "Select a single station to pause or resume"
+              }
             >
-              {paused ? "▶ Resume" : "⏸ Pause"}
+              {singleStation ? (paused ? "▶ Resume" : "⏸ Pause") : "Pause / Resume"}
             </button>
           )}
           <button
             class="secondary small"
-            onClick={() => setShowConfig(true)}
-            title="Show resolved station configuration"
+            disabled={!singleStation}
+            onClick={() => {
+              if (singleStation) setShowConfig(true);
+            }}
+            title={
+              singleStation
+                ? "Show resolved station configuration"
+                : "Select a single station to view its config"
+            }
           >
             Config
           </button>
@@ -434,12 +682,15 @@ export function StationPage({ instanceID, stationID }: Props) {
           )}
         </div>
         {runsQ.error && <div class="degraded-msg">error: {runsQ.error.message}</div>}
+        {stationListQ.error && (
+          <div class="degraded-msg">station list error: {stationListQ.error.message}</div>
+        )}
       </div>
 
-      {showConfig && (
+      {showConfig && singleStation && (
         <StationConfigDialog
           instanceID={instanceID}
-          stationID={stationID}
+          stationID={singleStation}
           onClose={() => setShowConfig(false)}
         />
       )}
@@ -456,14 +707,14 @@ export function StationPage({ instanceID, stationID }: Props) {
       {bulkRepublishOpen && selectedRuns.length > 0 && (
         <BulkPublicationDialog
           instanceID={instanceID}
-          stationID={stationID}
+          stationID={singleStation}
           runs={selectedRuns}
           onClose={() => setBulkRepublishOpen(false)}
           onAccepted={() => runsQ.refresh()}
         />
       )}
 
-      {(acceptedTaskOnly.length > 0 || failedTaskOnly.length > 0) && (
+      {runsActive && (acceptedTaskOnly.length > 0 || failedTaskOnly.length > 0) && (
         <div class="task-only-activity">
           <TaskOnlyTable
             title="Queued — no run yet"
@@ -471,6 +722,7 @@ export function StationPage({ instanceID, stationID }: Props) {
             items={acceptedTaskOnly}
             instanceID={instanceID}
             paused={paused}
+            stationPaused={stationPaused}
             isOperator={isOperator}
             onRetry={(taskID) => void retryTaskOnly(taskID)}
             onDelete={(taskID) => setDeleteTargets([{ taskID }])}
@@ -481,6 +733,7 @@ export function StationPage({ instanceID, stationID }: Props) {
             items={failedTaskOnly}
             instanceID={instanceID}
             paused={paused}
+            stationPaused={stationPaused}
             isOperator={isOperator}
             onRetry={(taskID) => void retryTaskOnly(taskID)}
             onDelete={(taskID) => setDeleteTargets([{ taskID }])}
@@ -489,7 +742,11 @@ export function StationPage({ instanceID, stationID }: Props) {
       )}
 
       <div class="station-table-wrap">
-        {runs.length === 0 && !runsQ.loading ? (
+        {!runsActive ? (
+          <div class="station-empty">
+            {allStationsLoading ? "Loading stations…" : noStationsMessage}
+          </div>
+        ) : runs.length === 0 && !runsQ.loading ? (
           taskOnly.length === 0 ? (
             <div class="station-empty">No runs or pending tasks found for this station.</div>
           ) : (
@@ -618,39 +875,41 @@ export function StationPage({ instanceID, stationID }: Props) {
         )}
       </div>
 
-      <div class="station-pagination">
-        <div class="pagination-info">
-          {data?.ordering && <span class="ordering">sorted: {data.ordering}</span>}
+      {runsActive && (
+        <div class="station-pagination">
+          <div class="pagination-info">
+            {data?.ordering && <span class="ordering">sorted: {data.ordering}</span>}
+          </div>
+          <div class="pagination-controls">
+            <button
+              class="secondary small"
+              disabled={cursorStack.length === 0}
+              onClick={goPrev}
+            >
+              ← Prev
+            </button>
+            <span class="page-num">
+              {cursorStack.length + 1}
+            </span>
+            <button
+              class="secondary small"
+              disabled={!hasNext}
+              onClick={goNext}
+            >
+              Next →
+            </button>
+            <select
+              class="page-size-select"
+              value={pageSize}
+              onChange={(e) => changePageSize(Number((e.target as HTMLSelectElement).value))}
+            >
+              {PAGE_SIZE_OPTIONS.map((n) => (
+                <option key={n} value={n}>{n} / page</option>
+              ))}
+            </select>
+          </div>
         </div>
-        <div class="pagination-controls">
-          <button
-            class="secondary small"
-            disabled={cursorStack.length === 0}
-            onClick={goPrev}
-          >
-            ← Prev
-          </button>
-          <span class="page-num">
-            {cursorStack.length + 1}
-          </span>
-          <button
-            class="secondary small"
-            disabled={!hasNext}
-            onClick={goNext}
-          >
-            Next →
-          </button>
-          <select
-            class="page-size-select"
-            value={pageSize}
-            onChange={(e) => changePageSize(Number((e.target as HTMLSelectElement).value))}
-          >
-            {PAGE_SIZE_OPTIONS.map((n) => (
-              <option key={n} value={n}>{n} / page</option>
-            ))}
-          </select>
-        </div>
-      </div>
+      )}
     </div>
   );
 }

@@ -8,7 +8,7 @@ import type {
 
 interface Props {
   instanceID: string;
-  stationID: string;
+  stationID?: string;
   runs: StationRun[];
   onClose: () => void;
   onAccepted: () => void;
@@ -147,7 +147,7 @@ export function BulkPublicationDialog({
         onClick={(e) => e.stopPropagation()}
       >
         <div class="info-dialog-header">
-          <h3>Repeat publish — {instanceID} / {stationID}</h3>
+          <h3>Repeat publish — {instanceID} / {stationID ?? "selected runs"}</h3>
           <button
             class="icon-btn"
             onClick={busy ? undefined : onClose}

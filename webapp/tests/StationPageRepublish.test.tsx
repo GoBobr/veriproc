@@ -36,7 +36,10 @@ function mockAPI(opts?: { rejectFailedRun?: boolean }) {
     if (url.endsWith("/api/console/instances")) {
       return response({ items: [], ui: { refresh_interval_ms: 5000 } });
     }
-    if (url.includes("/stations/scecli/runs")) {
+    if (url.endsWith("/api/console/instances/eucent/stations")) {
+      return response({ items: [{ station_id: "scecli", paused: false }] });
+    }
+    if (url.includes("/api/console/instances/eucent/runs")) {
       return response({
         items: runs,
         page_size: 50,

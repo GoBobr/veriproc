@@ -145,6 +145,11 @@ count visible task occupants beyond the configured slot count.
 tracks with a 10px outer gutter and 10px spacing between cards; each card keeps
 its configured maximum width and never centers itself in an unused track.
 
+Each instance card header carries a read-only **Station view →** link next to the
+health indicator. It opens that instance's station activity page in the same tab
+with all stations selected (`#/instances/{instance_id}/stations?mode=all`). The
+link is available to viewer and anonymous read-only sessions.
+
 ## 10.4 Security notes
 
 - **Shared access profile:** with `auth.profile_path` set, the gateway verifies console
@@ -296,17 +301,28 @@ window expires, nothing is deleted and a `409` (`cancellation_failed`) is return
 the run that would not settle. Successful deletions are audited as `delete_task` /
 `delete_run`, with a note when runs had to be cancelled first.
 
-### Station activity endpoint
+### Station list and station activity endpoints
 
 ```
+GET /api/console/instances/{instance_id}/stations
+GET /api/console/instances/{instance_id}/runs?station_id=...&station_id=...
 GET /api/console/instances/{instance_id}/stations/{station_id}/runs
 ```
 
-Returns a paginated list of runs for the specified station, proxied from the upstream
-`GET /api/v1/runs` endpoint. Supports the following query parameters:
+The station-list endpoint proxies the upstream `GET /api/v1/stations` response and
+returns `items` with `station_id`, `station_name` when known, and `paused`. It backs the
+station filter dropdown and its per-station paused markers.
+
+The instance-level runs endpoint accepts one or more repeated `station_id` query
+parameters. Requests with no non-empty `station_id` are rejected with `400
+invalid_request` so a missing filter cannot become an implicit all-runs query. The
+legacy path-scoped station runs endpoint remains supported for single-station clients
+and uses the same query and response behavior. Both endpoints proxy the upstream
+`GET /api/v1/runs` endpoint and support:
 
 | Param | Meaning |
 |-------|---------|
+| `station_id` | Station filter. Repeat the parameter to select multiple stations; the instance-level endpoint requires at least one value. |
 | `limit` | Page size (1–200, default: 50). |
 | `cursor` | Opaque pagination cursor from a previous response's `next_cursor`. |
 | `state` | Filter by run state (e.g. `running`, `failed`, `complete`). |
@@ -314,12 +330,15 @@ Returns a paginated list of runs for the specified station, proxied from the ups
 | `order` | Sort direction: `ASC` or `DESC` (default: `DESC`). |
 
 The response includes `items`, `page_size`, `next_cursor`, `ordering`, `filters`, and
-`task_only`. `task_only` is a separate bounded collection of tasks whose upstream
-`latest_retry_index` is null or absent, with `task_id`, `state`, `created_at`,
-`start`, `end`, and `failure_summary` when known. It covers accepted tasks held at
-admission and tasks that failed before run creation. Task-only enrichment is
-best-effort: failure to list tasks does not fail the run page. Run cursor,
-sorting, state filtering, and batch operations continue to apply only to real
+`task_only`. Sorting and cursor pagination apply across the combined multi-station
+result set. `paused` is present only when exactly one station is queried; multi-station
+responses omit it, and per-station paused information comes from the station-list
+endpoint. `task_only` is a separate bounded collection of tasks whose upstream
+`latest_retry_index` is null or absent, with `task_id`, `station_id` when known, `state`,
+`created_at`, `start`, `end`, and `failure_summary` when known. It covers accepted tasks
+held at admission and tasks that failed before run creation across the selected stations.
+Task-only enrichment is best-effort: failure to list tasks does not fail the run page.
+Run cursor, sorting, state filtering, and batch operations continue to apply only to real
 run items.
 
 ### Station config endpoint
@@ -334,20 +353,70 @@ consumes it.
 
 ## 10.6 Station Activity View
 
-Clicking a station label on the dashboard opens a **station activity page** in a new
-browser tab. The page displays task-only activity (when present) followed by a
-scrollable, sortable, paginated table of all runs for that station.
+Clicking a station label on the dashboard opens a **station activity page** in the same
+browser tab for that station. The instance card **Station view →** link opens the same
+page with all stations selected. The page displays task-only activity (when present)
+followed by a scrollable, sortable, paginated table of runs for the selected station set.
+Task detail links continue to open in a new tab.
+
+### Station filter
+
+The station selection is shown inline in the page title as a dropdown trigger with a
+chevron. The collapsed label summarizes the selection:
+
+- one station: the station id, e.g. `adpp_tce / watch`;
+- a subset: ids joined with ` + `, truncated with `+N more` when long, e.g.
+  `adpp_tce / watch + s_ndv + s_camsp` or `adpp_tce / watch + s_ndv + 3 more`;
+- every configured station: `adpp_tce / all stations`;
+- no stations: `adpp_tce / no stations`.
+
+Opening the dropdown lists every configured station with a checkbox and a `paused`
+marker when that station is paused. **Select all** checks every station and selects
+`all stations`; **Unselect all** clears the selection, shows an empty-state prompt, and
+issues no station-runs request. Checking one station from `no stations` starts a subset
+containing just that station, and checking the last remaining station canonicalizes the
+selection to `all stations`. The dropdown stays open while stations are toggled and
+closes on outside click or `Escape`.
+
+Selection is encoded in the hash route so reload, back/forward, and shared links work:
+`#/instances/{id}/stations?mode=all`, `#/instances/{id}/stations?mode=none`, or
+`#/instances/{id}/stations?stations=watch&stations=s_ndv`. A legacy single-station path
+(`#/instances/{id}/stations/{station_id}`) selects that station; a pathless
+`#/instances/{id}/stations` route defaults to `all stations`. Changing the selection
+resets the run cursor and clears selected runs.
+
+The filter applies one paginated, server-sorted run query across the selected stations
+(one repeated `station_id` parameter per station). No separate station column is shown:
+task and run identifiers already encode their destination station prefix.
+
+### Per-station header controls
+
+**Pause/Resume**, **Config**, and the paused badge are single-station controls. They are
+enabled only when the effective selection resolves to exactly one station (including
+`all stations` when the instance has one configured station). With a subset of several
+stations or `no stations`, Pause/Resume and Config are disabled with a single-station
+tooltip, Pause/Resume shows a neutral `Pause / Resume` label, and the paused badge is
+hidden. Config opens the resolved configuration for the effective single station. Run
+**Select** mode and the per-run batch actions remain available across multi-station
+results.
 
 ### Task-only activity
 
 Tasks that never created a run appear above the run table:
 
 - **Queued — no run yet** lists accepted tasks. This includes tasks held because
-  the station is paused. The row explains the stopped admission state and links
-  to the task without a synthetic `/runs/0` reference.
+  their destination station is paused. The row explains the stopped admission state and
+  links to the task without a synthetic `/runs/0` reference. In multi-station and
+  all-stations views the paused explanation is derived from each task's destination
+  station paused state (from the station-list endpoint); when unknown, the generic
+  accepted/waiting text is shown.
 - **Failed before run creation** lists tasks whose preparation failed, including
   the task's `failure_summary`, so missing mandatory inputs are visible even
   though no run or working root exists.
+
+Task-only activity is shown for every selected station; the `no stations` selection
+state shows no task-only records and issues no runs request. Task-only rows do not add a
+station column — the task identifier already carries the destination station prefix.
 
 Task-only rows are not part of run sorting, cursor pagination, select-all, batch
 cancel, or batch delete. Operators can open/delete accepted rows and open, retry,
@@ -367,15 +436,20 @@ be cancelled because there is no run to cancel.
 
 ### Sorting
 
-Clicking a column header toggles the sort direction (ascending/descending). Sorting is
-server-side and applies across all pages. Available sort columns: `run_id` (default),
-`created_at`, and `task_id`.
+On first open the table sorts by **Created** descending so the newest runs appear first.
+Clicking a column header switches to that column (or toggles the sort direction when it is
+already active). Sorting is server-side and applies across all pages and across the selected
+station set. Available sort columns: `created_at` (initial page default), `run_id`, and
+`task_id`. The underlying runs endpoint keeps `run_id` as its API default when `sort` is
+omitted; the station view always sends its selected sort explicitly.
 
 ### Pagination
 
 The table uses cursor-based pagination with a configurable page size (default: 50,
 configurable via `ui.station_runs_page_size`). A page-size selector offers 10, 25, 50,
-or 100 runs per page. Prev/Next buttons navigate between pages.
+or 100 runs per page. Prev/Next buttons navigate between pages. Cursor pagination covers
+the combined selected-station result set; the `no stations` state hides pagination and
+shows the empty-state prompt.
 
 ### Status colours
 
@@ -392,9 +466,11 @@ Status buttons and run badges reuse the same colour scheme as the dashboard slot
 ### Station config dialog
 
 The station activity page header offers a **Config** button (next to Pause/Unpause; available to
-viewers as a read-only action). It opens a modal dialog showing the station's fully resolved
-configuration as a scrollable, read-only YAML document — including the container image tag
-under `execution.container.image`.
+viewers as a read-only action). It is enabled only when the effective station selection
+resolves to one station; otherwise it is grayed out with a single-station tooltip. It
+opens for the effective single station, not necessarily the original station path. The
+modal shows the station's fully resolved configuration as a scrollable, read-only YAML
+document — including the container image tag under `execution.container.image`.
 
 The content is a **startup snapshot**: `<env:VAR>` references were expanded when the daemon
 loaded `station.yaml`, and instance `definitions` references are resolved for display; per-run
@@ -443,6 +519,10 @@ The **Select** button next to **Config** toggles a checkbox column (operators on
   per-run cancels over the selected non-terminal runs), and **delete selected** (one
   aggregated delete dialog merging the per-run dry-run reports; deletions run
   sequentially and partial failures are surfaced).
+- Run selection and batch operations remain available across multi-station and
+  all-stations results; the repeat-publish dialog heading shows `selected runs` instead
+  of one station id when the selection spans stations.
+- Changing the station filter resets the selected runs and pagination cursor.
 - Leaving select mode (**Done**) clears the selection.
 
 ### Task page

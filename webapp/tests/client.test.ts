@@ -126,3 +126,38 @@ describe("ConsoleClient", () => {
     expect(res2.skipped).toBe(1);
   });
 });
+
+describe("ConsoleClient station filter methods", () => {
+  it("stations fetches the proxied instance station list", async () => {
+    let url = "";
+    let method = "";
+    globalThis.fetch = mockFetch((input, init) => {
+      url = String(input);
+      method = init?.method ?? "GET";
+      return jsonOk({ items: [{ station_id: "watch", paused: true }] });
+    }) as typeof fetch;
+    const c = new ConsoleClient("tok");
+    const res = await c.stations("eucent");
+    expect(method).toBe("GET");
+    expect(url).toBe("/api/console/instances/eucent/stations");
+    expect(res.items?.[0].station_id).toBe("watch");
+  });
+
+  it("listInstanceRuns repeats station_id and forwards pagination controls", async () => {
+    let url = "";
+    globalThis.fetch = mockFetch((input) => {
+      url = String(input);
+      return jsonOk({ items: [], page_size: 25, ordering: "", filters: {} });
+    }) as typeof fetch;
+    const c = new ConsoleClient("tok");
+    await c.listInstanceRuns("eucent", ["watch", "s_ndv"], {
+      limit: 25,
+      cursor: "page-2",
+      sort: "created_at",
+      order: "ASC",
+    });
+    expect(url).toBe(
+      "/api/console/instances/eucent/runs?station_id=watch&station_id=s_ndv&limit=25&cursor=page-2&sort=created_at&order=ASC"
+    );
+  });
+});
